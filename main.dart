@@ -452,6 +452,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   DateTime _lastReconnect = DateTime.fromMillisecondsSinceEpoch(0);
   bool _reconnecting = false;
   bool _autoPairing = false;
+  Future<String?>? _pairFlight; // طلب ربط واحد بس في نفس الوقت
   String _pairMsg = '';
   bool _driverOk = false;
   String _driverWhy = '';
@@ -1206,16 +1207,32 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     return found.values.toList();
   }
 
-  // ربط من غير كود: طلب للكمبيوتر، موافقة مرة واحدة عليه، وبعدها تلقائي
-  Future<String?> _pair(String ip, {bool quick = false}) async {
+  // ربط من غير كود: طلب للكمبيوتر، موافقة مرة واحدة عليه، وبعدها تلقائي.
+  // طلب واحد بس في نفس الوقت: الربط التلقائي والإعدادات كانوا بيطلبوا مع
+  // بعض في نفس اللحظة ويخبطوا في بعض.
+  Future<String?> _pair(String ip, {bool quick = false}) {
+    if (_pairFlight != null) return _pairFlight!;
+    final f = _pairInner(ip, quick: quick);
+    _pairFlight = f;
+    f.whenComplete(() => _pairFlight = null);
+    return f;
+  }
+
+  Future<String?> _pairInner(String ip, {bool quick = false}) async {
     padLog('ربط: بطلب من $ip${quick ? ' (سريع)' : ' — مستني موافقة الكمبيوتر'}');
     final deadline = DateTime.now().add(Duration(seconds: quick ? 6 : 125));
+    var errLogged = false;
     while (DateTime.now().isBefore(deadline)) {
       try {
         final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
         final req = await c.postUrl(Uri.parse('http://$ip:$kHttpPort/pad/pair'));
         req.headers.contentType = ContentType.json;
-        req.write(jsonEncode({'id': _deviceId, 'name': _deviceName, if (quick) 'quick': true}));
+        // الطول لازم يتحدد: من غيره الجسم بيتبعت مجزأ (chunked) والكمبيوتر
+        // كان بيقراه فاضي فيرفض الطلب من غير ما يظهر عنده أصلًا
+        final bytes = utf8.encode(
+            jsonEncode({'id': _deviceId, 'name': _deviceName, if (quick) 'quick': true}));
+        req.contentLength = bytes.length;
+        req.add(bytes);
         final res = await req.close().timeout(const Duration(seconds: 4));
         final txt = await res.transform(utf8.decoder).join();
         c.close(force: true);
@@ -1237,9 +1254,18 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           padLog('ربط: الكمبيوتر رفض');
           return 'الكمبيوتر رفض الربط — دوس اربط تاني ووافق على الكمبيوتر';
         }
+        if (d['state'] != 'asking' && !errLogged) {
+          errLogged = true;
+          padLog('ربط: الكمبيوتر رد بحالة مش متوقعة (${d['state']}) — هفضل أطلب');
+        }
       } catch (e) {
-        padLog('ربط: مش عارف أوصل لـ $ip ($e)');
-        return 'مش عارف أوصل للكمبيوتر — اتأكد إن الموبايل والكمبيوتر على نفس الواي فاي وإن A2R PC شغال ومحدّث';
+        // اتصال وقع (Broken pipe وغيره) ما يضيّعش الطلب: نكمّل طلب لحد
+        // الموافقة أو الرفض أو انتهاء المهلة، واللوج مرة واحدة بس
+        if (!errLogged) {
+          errLogged = true;
+          padLog('ربط: الاتصال وقع مع $ip ($e) — هعيد الطلب لوحدي');
+        }
+        if (quick) return 'مش عارف أوصل للكمبيوتر';
       }
       await Future.delayed(const Duration(seconds: 2));
     }
