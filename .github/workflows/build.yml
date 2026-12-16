@@ -1,0 +1,388 @@
+name: Build A2R PAD APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  APP_VERSION: "1.0.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Create Flutter project and add our code
+        run: |
+          flutter create --org com.a2r --project-name a2r_pad --platforms android app
+          cp main.dart app/lib/main.dart
+          cd app
+          flutter pub add shared_preferences
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.VIBRATE"/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:label="[^"]*"|android:label="A2R PAD"|' android/app/src/main/AndroidManifest.xml
+          grep -n "android:label" android/app/src/main/AndroidManifest.xml
+          sed -i "s/^version: .*/version: ${APP_VERSION}+${GITHUB_RUN_NUMBER}/" pubspec.yaml
+          grep -n "^version" pubspec.yaml
+
+      - name: App icon (A2R gold style)
+        working-directory: app
+        run: |
+          pip install -q pillow
+          python3 - <<'PYICON'
+
+          # أيقونة A2R PAD — نفس أسلوب أيقونات أحمد: خلفية غامقة + A2R دهبي وخط دهبي،
+          # والرمز فوقها دراع لعب دهبي (بدل موجات البث بتاعة Home)
+          import glob, math, os, subprocess
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
+          S = 2048
+          GOLD1 = (230, 255, 150); GOLD2 = (120, 220, 0)  # أسود لامع في فسفوري — اختيار أحمد
+          MASK = None
+
+          def find_font():
+              pats = ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+                      '/usr/share/fonts/**/DejaVuSans-Bold.ttf', '/usr/share/fonts/**/LiberationSans-Bold.ttf']
+              for _ in range(2):
+                  for p in pats:
+                      hits = glob.glob(p, recursive=True)
+                      if hits:
+                          return hits[0]
+                  try:
+                      subprocess.run('sudo apt-get install -y -qq fonts-dejavu-core', shell=True, timeout=180)
+                  except Exception:
+                      pass
+              return None
+
+          def grad(fn):
+              n = 256
+              g = Image.new('RGB', (n, n)); px = g.load()
+              for y in range(n):
+                  for x in range(n):
+                      px[x, y] = fn(x / (n - 1), y / (n - 1))
+              return g.resize((S, S), Image.BICUBIC)
+
+          def mix(c1, c2, u):
+              u = max(0.0, min(1.0, u))
+              return tuple(int(c1[i] + (c2[i] - c1[i]) * u) for i in range(3))
+
+          def bg_dark():
+              return grad(lambda x, y: mix((70, 70, 80), (5, 5, 8), math.hypot(x - .5, y - .30) / .9))
+
+          def gold():
+              a = math.radians(75); dx, dy = math.cos(a), math.sin(a)
+              k = abs(dx) * .5 + abs(dy) * .5
+              return grad(lambda x, y: mix(GOLD1, GOLD2, ((x - .5) * dx + (y - .5) * dy) / k * .5 + .5))
+
+          def fg_layer():
+              m = Image.new('L', (S, S), 0); d = ImageDraw.Draw(m)
+              # دراع لعب دهبي فوق
+              cx, cy = S * .5, S * .30; w, h = S * .62, S * .30
+              d.rounded_rectangle([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2],
+                                  radius=int(h * .48), outline=255, width=int(S * .028))
+              for sgn in (-1, 1):  # مقابض الدراع
+                  gx = cx + sgn * w * .40
+                  d.line([gx, cy + h * .28, gx + sgn * S * .055, cy + h * .72], fill=255, width=int(S * .075))
+                  r = S * .038
+                  d.ellipse([gx + sgn * S * .055 - r, cy + h * .72 - r,
+                             gx + sgn * S * .055 + r, cy + h * .72 + r], fill=255)
+              px, py, u = cx - w * .30, cy, S * .030  # أسهم شمال
+              d.rectangle([px - u * .55, py - u * 1.7, px + u * .55, py + u * 1.7], fill=255)
+              d.rectangle([px - u * 1.7, py - u * .55, px + u * 1.7, py + u * .55], fill=255)
+              bx, by, r, off = cx + w * .30, cy, S * .026, S * .058  # أزرار بلايستيشن يمين
+              d.polygon([(bx, by - off - r), (bx - r, by - off + r * .8), (bx + r, by - off + r * .8)], fill=255)
+              d.ellipse([bx + off - r, by - r, bx + off + r, by + r], outline=255, width=int(S * .012))
+              d.line([bx - r, by + off - r, bx + r, by + off + r], fill=255, width=int(S * .014))
+              d.line([bx + r, by + off - r, bx - r, by + off + r], fill=255, width=int(S * .014))
+              d.rectangle([bx - off - r * .85, by - r * .85, bx - off + r * .85, by + r * .85],
+                          outline=255, width=int(S * .012))
+              for sgn in (-1, 1):  # عصايتين
+                  sx, sy, r = cx + sgn * w * .13, cy + h * .16, S * .040
+                  d.ellipse([sx - r, sy - r, sx + r, sy + r], outline=255, width=int(S * .016))
+                  r2 = S * .016
+                  d.ellipse([sx - r2, sy - r2, sx + r2, sy + r2], fill=255)
+              font = find_font()
+              print('font:', font)
+              if font:
+                  f = ImageFont.truetype(font, int(S * .255))
+                  bb = d.textbbox((0, 0), 'A2R', font=f)
+                  tw, th = bb[2] - bb[0], bb[3] - bb[1]
+                  d.text(((S - tw) / 2 - bb[0], S * .55 - bb[1]), 'A2R', font=f, fill=255)
+                  by2 = S * .55 + th + S * .04
+                  d.rounded_rectangle([S * .5 - tw / 2, by2, S * .5 + tw / 2, by2 + S * .03],
+                                      radius=S * .015, fill=255)
+              fg = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+              sh = m.filter(ImageFilter.GaussianBlur(45)).point(lambda v: v * 120 // 255)
+              tmp = Image.new('L', (S, S), 0); tmp.paste(sh, (0, 35))
+              fg.paste(Image.new('RGBA', (S, S), (0, 0, 0, 255)), (0, 0), tmp)
+              fg.paste(gold().convert('RGBA'), (0, 0), m)
+              global MASK
+              MASK = m.copy()
+              return fg
+
+          BG = bg_dark()
+          FG = fg_layer()
+          FULL = BG.convert('RGBA'); FULL.alpha_composite(FG)
+
+          def legacy(px):
+              big = px * 4
+              img = FULL.resize((big, big), Image.LANCZOS)
+              msk = Image.new('L', (big, big), 0)
+              ImageDraw.Draw(msk).rounded_rectangle([0, 0, big - 1, big - 1], radius=int(big * .22), fill=255)
+              out = Image.new('RGBA', (big, big), (0, 0, 0, 0)); out.paste(img, (0, 0), msk)
+              return out.resize((px, px), Image.LANCZOS)
+
+          def round_icon(px):
+              big = px * 4
+              img = FULL.resize((big, big), Image.LANCZOS)
+              msk = Image.new('L', (big, big), 0)
+              ImageDraw.Draw(msk).ellipse([0, 0, big - 1, big - 1], fill=255)
+              out = Image.new('RGBA', (big, big), (0, 0, 0, 0)); out.paste(img, (0, 0), msk)
+              return out.resize((px, px), Image.LANCZOS)
+
+          def adaptive(px108):
+              inner = round(px108 * 72 / 108); off = (px108 - inner) // 2
+              fg = Image.new('RGBA', (px108, px108), (0, 0, 0, 0))
+              fg.paste(FG.resize((inner, inner), Image.LANCZOS), (off, off))
+              bg = BG.resize((inner, inner), Image.LANCZOS).resize((px108, px108), Image.LANCZOS)
+              return bg, fg
+
+          res = 'android/app/src/main/res'
+          for name, px in {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}.items():
+              d = f'{res}/mipmap-{name}'
+              os.makedirs(d, exist_ok=True)
+              legacy(px).save(f'{d}/ic_launcher.png')
+              round_icon(px).save(f'{d}/ic_launcher_round.png')
+              b, f = adaptive(px * 108 // 48)
+              b.save(f'{d}/ic_launcher_background.png')
+              f.save(f'{d}/ic_launcher_foreground.png')
+          os.makedirs(f'{res}/mipmap-anydpi-v26', exist_ok=True)
+          xml = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                 '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                 '    <background android:drawable="@mipmap/ic_launcher_background"/>\n'
+                 '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+                 '</adaptive-icon>\n')
+          for n in ('ic_launcher', 'ic_launcher_round'):
+              open(f'{res}/mipmap-anydpi-v26/{n}.xml', 'w').write(xml)
+          # أيقونة إشعار (شفافية بس): الدراع + A2R أبيض على شفاف، 24dp
+          bb = MASK.getbbox()
+          crop = MASK.crop(bb)
+          side = max(crop.size)
+          sq = Image.new('L', (side, side), 0)
+          sq.paste(crop, ((side - crop.size[0]) // 2, (side - crop.size[1]) // 2))
+          for name, px in {'mdpi': 24, 'hdpi': 36, 'xhdpi': 48, 'xxhdpi': 72, 'xxxhdpi': 96}.items():
+              d = f'{res}/drawable-{name}'
+              os.makedirs(d, exist_ok=True)
+              inner = px - 2 * max(1, px // 12)
+              a = sq.resize((inner, inner), Image.LANCZOS)
+              out = Image.new('RGBA', (px, px), (255, 255, 255, 0))
+              white = Image.new('RGBA', (inner, inner), (255, 255, 255, 255))
+              white.putalpha(a)
+              out.paste(white, ((px - inner) // 2, (px - inner) // 2))
+              out.save(f'{d}/ic_stat_a2r.png')
+          os.makedirs(f'{res}/raw', exist_ok=True)
+          open(f'{res}/raw/a2r_keep.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n'
+              '<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@drawable/ic_stat_a2r"/>\n')
+          for r, _, fs in os.walk(res):
+              for f in fs:
+                  if 'ic_launcher' in f or 'ic_stat' in f: print(os.path.join(r, f))
+          PYICON
+
+      # توقيع ثابت — كل نسخة بنفس التوقيع، فالتحديث بيتثبت فوق القديم من غير ما تمسح التطبيق.
+      # المفتاح بيتعمل من «جملة سر» واحدة في Secrets باسم A2R_SIGN_SECRET (مفيش ملف مفتاح في الريبو خالص).
+      - name: Signing key (ثابت من A2R_SIGN_SECRET)
+        working-directory: app
+        env:
+          A2R_SIGN_SECRET: ${{ secrets.A2R_SIGN_SECRET }}
+        run: |
+          if [ ${#A2R_SIGN_SECRET} -lt 12 ]; then
+            echo "::warning title=التوقيع::مفيش Secret اسمه A2R_SIGN_SECRET (أو أقصر من 12 حرف) — النسخة دي متوقعة بمفتاح مؤقت وهتتطلب مسح التطبيق القديم"
+            echo "### ⚠️ التوقيع: مفتاح مؤقت (ضيف Secret اسمه A2R_SIGN_SECRET علشان التوقيع يثبت)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          KS_DIR="$RUNNER_TEMP/a2rks"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+          cat > "$KS_DIR/a2r_sign.py" <<'PYSIGN'
+          #!/usr/bin/env python3
+          # A2R PAD: deterministic signing key from ONE secret phrase (GitHub secret A2R_SIGN_SECRET).
+          # Same phrase -> same RSA key + same certificate on every build -> APK signature never changes.
+          # Pure Python (no pip). Writes key.pem + cert.pem; the workflow packs them into a .p12 with openssl.
+          import hashlib, hmac, sys, os
+
+          def drbg(seed):
+              c = 0
+              while True:
+                  yield hashlib.sha256(seed + c.to_bytes(8, 'big')).digest()
+                  c += 1
+
+          class Rnd:
+              def __init__(self, seed):
+                  self.g = drbg(seed); self.buf = b''
+              def bytes(self, n):
+                  while len(self.buf) < n:
+                      self.buf += next(self.g)
+                  out, self.buf = self.buf[:n], self.buf[n:]
+                  return out
+              def int_below(self, n):
+                  k = (n.bit_length() + 7) // 8 + 8
+                  return int.from_bytes(self.bytes(k), 'big') % n
+
+          SMALL = [p for p in range(3, 2000, 2) if all(p % d for d in range(3, int(p ** 0.5) + 1, 2))]
+
+          def is_probable_prime(n, r):
+              if n < 2: return False
+              for p in SMALL:
+                  if n % p == 0: return n == p
+              d, s = n - 1, 0
+              while d % 2 == 0: d //= 2; s += 1
+              for _ in range(48):
+                  a = 2 + r.int_below(n - 3)
+                  x = pow(a, d, n)
+                  if x in (1, n - 1): continue
+                  for _ in range(s - 1):
+                      x = pow(x, 2, n)
+                      if x == n - 1: break
+                  else:
+                      return False
+              return True
+
+          def gen_prime(r, bits, e):
+              while True:
+                  c = int.from_bytes(r.bytes(bits // 8), 'big') | (3 << (bits - 2)) | 1
+                  if (c - 1) % e == 0: continue
+                  if is_probable_prime(c, r): return c
+
+          def der_len(n):
+              if n < 0x80: return bytes([n])
+              b = n.to_bytes((n.bit_length() + 7) // 8, 'big'); return bytes([0x80 | len(b)]) + b
+          def tlv(tag, body): return bytes([tag]) + der_len(len(body)) + body
+          def dint(v):
+              b = v.to_bytes(max(1, (v.bit_length() + 8) // 8), 'big'); return tlv(0x02, b)
+          def seq(*xs): return tlv(0x30, b''.join(xs))
+          def oid(s):
+              p = [int(x) for x in s.split('.')]; out = bytes([40 * p[0] + p[1]])
+              for v in p[2:]:
+                  enc = [v & 0x7f]; v >>= 7
+                  while v: enc.append(0x80 | (v & 0x7f)); v >>= 7
+                  out += bytes(reversed(enc))
+              return tlv(0x06, out)
+          def utf8(s): return tlv(0x0c, s.encode())
+          def gtime(s): return tlv(0x18, s.encode())
+          def pem(label, der):
+              import base64
+              b = base64.b64encode(der).decode()
+              return f'-----BEGIN {label}-----\n' + '\n'.join(b[i:i + 64] for i in range(0, len(b), 64)) + f'\n-----END {label}-----\n'
+
+          def build(secret):
+              seed = hmac.new(secret.encode(), b'a2r-pos2-apk-signing-v1', hashlib.sha256).digest()
+              r = Rnd(seed); e = 65537
+              while True:
+                  p = gen_prime(r, 1024, e); q = gen_prime(r, 1024, e)
+                  if p == q: continue
+                  if p < q: p, q = q, p
+                  n = p * q
+                  if n.bit_length() == 2048: break
+              d = pow(e, -1, (p - 1) * (q - 1))
+              key = seq(dint(0), dint(n), dint(e), dint(d), dint(p), dint(q), dint(d % (p - 1)), dint(d % (q - 1)), dint(pow(q, -1, p)))
+              sha256rsa = seq(oid('1.2.840.113549.1.1.11'), tlv(0x05, b''))
+              name = seq(tlv(0x31, seq(oid('2.5.4.3'), utf8('A2R POS2'))), tlv(0x31, seq(oid('2.5.4.10'), utf8('A2R'))))
+              spki = seq(seq(oid('1.2.840.113549.1.1.1'), tlv(0x05, b'')), tlv(0x03, b'\x00' + seq(dint(n), dint(e))))
+              tbs = seq(tlv(0xa0, dint(2)), dint(1), sha256rsa, name,
+                        seq(gtime('20260101000000Z'), gtime('20760101000000Z')), name, spki)
+              h = hashlib.sha256(tbs).digest()
+              di = seq(seq(oid('2.16.840.1.101.3.4.2.1'), tlv(0x05, b'')), tlv(0x04, h))
+              k = 256
+              em = b'\x00\x01' + b'\xff' * (k - len(di) - 3) + b'\x00' + di
+              sig = pow(int.from_bytes(em, 'big'), d, n).to_bytes(k, 'big')
+              cert = seq(tbs, sha256rsa, tlv(0x03, b'\x00' + sig))
+              return pem('RSA PRIVATE KEY', key), pem('CERTIFICATE', cert), hashlib.sha256(cert).hexdigest()
+
+          if __name__ == '__main__':
+              secret = os.environ.get('A2R_SIGN_SECRET', '')
+              if len(secret) < 12:
+                  print('secret too short'); sys.exit(2)
+              out = sys.argv[1] if len(sys.argv) > 1 else '.'
+              k, c, fp = build(secret)
+              open(os.path.join(out, 'key.pem'), 'w').write(k)
+              open(os.path.join(out, 'cert.pem'), 'w').write(c)
+              print('cert sha256:', fp)
+          PYSIGN
+          python3 "$KS_DIR/a2r_sign.py" "$KS_DIR"
+          PW=$(printf '%s' "$A2R_SIGN_SECRET:a2r-pad-store" | sha256sum | cut -c1-32)
+          echo "::add-mask::$PW"
+          openssl pkcs12 -export -inkey "$KS_DIR/key.pem" -in "$KS_DIR/cert.pem" -name a2r -passout "pass:$PW" \
+            -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256 -out "$KS_DIR/a2r.p12"
+          rm -f "$KS_DIR/key.pem" "$KS_DIR/a2r_sign.py"
+          FP=$(openssl x509 -in "$KS_DIR/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+          echo "A2R_KS=$KS_DIR/a2r.p12" >> "$GITHUB_ENV"
+          echo "A2R_KS_PW=$PW" >> "$GITHUB_ENV"
+          echo "A2R_CERT_FP=$FP" >> "$GITHUB_ENV"
+          python3 - <<'PYGR'
+          import glob, re
+          f = glob.glob('android/app/build.gradle.kts')
+          assert f, 'build.gradle.kts not found'
+          f = f[0]
+          s = open(f, encoding='utf-8').read()
+          cfg = (
+              '    signingConfigs {\n'
+              '        create("a2r") {\n'
+              '            storeFile = file(System.getenv("A2R_KS"))\n'
+              '            storeType = "pkcs12"\n'
+              '            storePassword = System.getenv("A2R_KS_PW")\n'
+              '            keyAlias = "a2r"\n'
+              '            keyPassword = System.getenv("A2R_KS_PW")\n'
+              '            enableV1Signing = true\n'
+              '            enableV2Signing = true\n'
+              '        }\n'
+              '    }\n\n')
+          assert s.count('    buildTypes {') == 1, 'buildTypes block not found'
+          s = s.replace('    buildTypes {', cfg + '    buildTypes {', 1)
+          s, n = re.subn(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', 'signingConfig = signingConfigs.getByName("a2r")', s)
+          assert n == 1, 'release signingConfig line not found'
+          open(f, 'w', encoding='utf-8').write(s)
+          print(s)
+          PYGR
+          echo "### 🔏 التوقيع ثابت — بصمة الشهادة: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "(لازم البصمة دي تفضل هي هي في كل نسخة)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gradle - also resolve plugins from Maven Central
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          cd app
+          VER="${APP_VERSION}+${GITHUB_RUN_NUMBER}"
+          ok=0
+          for i in 1 2; do
+            if flutter build apk --release --no-shrink --target-platform android-arm64 --dart-define=APP_VERSION=$VER 2>&1 | tee -a ../release_build.log; then ok=1; break; fi
+            echo "Release attempt $i failed, retrying in 30s..."
+            sleep 30
+          done
+          if [ "$ok" != 1 ]; then
+            echo "Release failed, falling back to debug build"
+            flutter build apk --debug --dart-define=APP_VERSION=$VER && ok=2
+          fi
+          test "$ok" != 0
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT=app/build/app/outputs/flutter-apk
+          if [ -f "$OUT/app-release.apk" ]; then cp "$OUT/app-release.apk" A2R-PAD.apk; else cp "$OUT/app-debug.apk" A2R-PAD.apk; fi
+          ls -lh A2R-PAD.apk
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" A2R-PAD.apk --title "A2R PAD 1.0.${GITHUB_RUN_NUMBER}" --notes "build ${GITHUB_RUN_NUMBER}" --latest --target ${{ github.sha }}
