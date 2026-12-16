@@ -2486,9 +2486,13 @@ class _SetupDialogState extends State<_SetupDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      titlePadding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+      contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
       title: const Text('A2R PAD — دراع اللعب'),
       content: SizedBox(
-        width: 420,
+        width: 520,
+        height: MediaQuery.of(context).size.height * 0.82,
         child: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start, children: [
