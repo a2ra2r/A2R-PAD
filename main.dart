@@ -149,7 +149,174 @@ String encodeProfiles(List<PadProfile> profiles, int active) => jsonEncode({
     return (profiles: defaultProfiles(), active: 0);
   }
 }
+// ---- عجلة القيادة: ميل الموبايل (accelerometer) -> عصاية شمال أفقي ----
+// ax بالمتر/ث² على محور الجهاز القصير؛ الميل الكامل ~9.81. بنقسم على 7 علشان
+// ميل معقول (~45°) يوصل للآخر، والحساسية/المنطقة الميتة من shapeAxis.
+double tiltAxis(double ax, double sens, double deadzone, {bool invert = false}) {
+  final raw = (ax / 7.0).clamp(-1.0, 1.0).toDouble();
+  final v = shapeAxis(raw, sens, deadzone);
+  return invert ? -v : v;
+}
+
+// ---- تصويب بالحركة: جيروسكوب (راديان/ث) بيحرّك العصاية اليمين ----
+// بنجمّع الدوران على قيمة العصاية وبنرجّعها للصفر تدريجيًا (decay) علشان
+// اللفة السريعة تصوّب وبعدين ترجع للوسط لوحدها.
+double gyroAxisStep(double cur, double rate, double dtSec, double sens,
+    {bool invert = false}) {
+  final dt = dtSec.clamp(0.0, 0.1).toDouble();
+  final decayed = cur * math.max(0.0, 1 - dt * 2.2);
+  final delta = rate * dt * sens.clamp(0.2, 3.0).toDouble() * 1.6;
+  return (decayed + (invert ? -delta : delta)).clamp(-1.0, 1.0).toDouble();
+}
+
+// ---- كومبو: سلسلة أزرار، كل خطوة زرار + مدة ضغطه بالمللي ثانية ----
+class ComboStep {
+  int bit;
+  int ms;
+  ComboStep(this.bit, this.ms);
+  Map<String, dynamic> toJson() => {'bit': bit, 'ms': ms};
+}
+
+const kComboMaxSteps = 12;
+
+List<ComboStep> sanitizeCombo(List<ComboStep> steps) => [
+      for (final s in steps.take(kComboMaxSteps))
+        if (kBtnNames.containsKey(s.bit) || s.bit == bPs)
+          ComboStep(s.bit, s.ms.clamp(30, 2000).toInt())
+    ];
+
+String encodeCombo(List<ComboStep> steps) =>
+    jsonEncode([for (final s in sanitizeCombo(steps)) s.toJson()]);
+
+List<ComboStep> decodeCombo(String? raw) {
+  try {
+    final list = jsonDecode(raw ?? '[]') as List;
+    return sanitizeCombo([
+      for (final e in list.whereType<Map>())
+        if (e['bit'] is int)
+          ComboStep(e['bit'] as int, e['ms'] is int ? e['ms'] as int : 150)
+    ]);
+  } catch (_) {
+    return [];
+  }
+}
+
+int comboTotalMs(List<ComboStep> steps) =>
+    steps.fold(0, (a, s) => a + s.ms);
+
+/// الزرار المضغوط في الكومبو بعد elapsedMs من بدايته، أو -1 لو خلص/لسه
+int comboBitAt(List<ComboStep> steps, int elapsedMs) {
+  if (elapsedMs < 0) return -1;
+  var t = 0;
+  for (final s in steps) {
+    if (elapsedMs < t + s.ms) return s.bit;
+    t += s.ms;
+  }
+  return -1;
+}
+
+// ---- ترتيب الأزرار بالسحب: إزاحات (نسبة من الشاشة) لكل شكل لوحده ----
+// الشكل: {"0": {"dpad": [dx, dy], ...}, "1": {...}}
+const kLayoutIds = ['dpad', 'face', 'lstick', 'rstick', 'center', 'l3', 'r3'];
+
+Map<int, Map<String, List<double>>> decodeLayout(String? raw) {
+  final out = <int, Map<String, List<double>>>{0: {}, 1: {}};
+  try {
+    final d = jsonDecode(raw ?? '{}') as Map;
+    for (final shape in [0, 1]) {
+      final m = d['$shape'];
+      if (m is! Map) continue;
+      for (final id in kLayoutIds) {
+        final v = m[id];
+        if (v is List && v.length == 2 && v[0] is num && v[1] is num) {
+          out[shape]![id] = [
+            (v[0] as num).toDouble().clamp(-0.4, 0.4).toDouble(),
+            (v[1] as num).toDouble().clamp(-0.4, 0.4).toDouble(),
+          ];
+        }
+      }
+    }
+  } catch (_) {}
+  return out;
+}
+
+String encodeLayout(Map<int, Map<String, List<double>>> layout) =>
+    jsonEncode({
+      for (final shape in [0, 1])
+        '$shape': {
+          for (final e in (layout[shape] ?? {}).entries)
+            if (kLayoutIds.contains(e.key) && e.value.length == 2)
+              e.key: [
+                e.value[0].clamp(-0.4, 0.4).toDouble(),
+                e.value[1].clamp(-0.4, 0.4).toDouble(),
+              ]
+        }
+    });
+
+// ---- إخفاء أزرار ----
+String encodeHidden(Set<int> hidden) => jsonEncode(hidden.toList()..sort());
+
+Set<int> decodeHidden(String? raw) {
+  try {
+    final list = jsonDecode(raw ?? '[]') as List;
+    return {
+      for (final v in list)
+        if (v is int && (kBtnNames.containsKey(v) || v == bPs)) v
+    };
+  } catch (_) {
+    return {};
+  }
+}
+
+// ---- لاعبين: عرض رقم اللاعب اللي الكمبيوتر خصصه (لحد ٤) ----
+String playerLabel(int player, int maxPlayers) {
+  if (player <= 0) return '';
+  return maxPlayers > 0 ? 'لاعب $player من $maxPlayers' : 'لاعب $player';
+}
+
+// ---- وضع توفير البطارية: معدل إرسال أبطأ ونبضة أطول ----
+int sendIntervalMs(bool batterySaver) => batterySaver ? 33 : 0; // 0 = فورًا (لحد ~60/ث)
+int heartbeatMs(bool batterySaver) => batterySaver ? 1000 : 250;
+
+// ---- بروتوكول الماوس والكيبورد (نفس بورت الدراع 47820) ----
+// btn: -1 = حركة/سكرول بس، 0 = شمال، 1 = يمين، 2 = وسط (زي الكمبيوتر)
+Map<String, dynamic> padMousePacket(String tok,
+        {double dx = 0, double dy = 0, int btn = -1, bool down = false,
+        double wheel = 0}) =>
+    {'t': 'padmouse', 'tok': tok, 'dx': dx, 'dy': dy, 'btn': btn,
+     'down': down, 'wheel': wheel};
+
+Map<String, dynamic> padKeyPacket(String tok, String key, bool down) =>
+    {'t': 'padkey', 'tok': tok, 'key': key, 'down': down};
+
+Map<String, dynamic> padTextPacket(String tok, String text) =>
+    {'t': 'padtext', 'tok': tok, 'text': text};
+
+// المفاتيح الخاصة في شاشة الماوس والكيبورد (الاسم اللي بيتبعت للكمبيوتر)
+const kSpecialKeys = <String, String>{
+  'enter': 'Enter', 'backspace': '⌫', 'space': 'مسافة', 'esc': 'Esc',
+  'tab': 'Tab', 'up': '↑', 'down': '↓', 'left': '←', 'right': '→',
+  'ctrl': 'Ctrl', 'alt': 'Alt', 'shift': 'Shift', 'win': 'Win',
+};
+const kModifierKeys = {'ctrl', 'alt', 'shift', 'win'};
 // === PURE END ===
+
+// مفاتيح تشغيل/إيقاف المميزات — كل ميزة ليها مفتاح واضح في الإعدادات،
+// والمقفولة ما تشتغلش ولا تزحم الشاشة. الحالة بتتحفظ كلها.
+class FeatureSettings {
+  bool steeringOn = false; // عجلة قيادة بالميل
+  double steeringSens = 1.0, steeringDz = 0.08;
+  bool steeringInvert = false;
+  bool gyroOn = false; // تصويب بالحركة
+  double gyroSens = 1.0;
+  bool gyroInvert = false;
+  bool comboOn = false;
+  List<ComboStep> combo = [];
+  bool hideOn = false; // إخفاء أزرار
+  Set<int> hidden = {};
+  bool mouseOn = false; // شاشة ماوس وكيبورد
+  bool batterySaver = false;
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -200,6 +367,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   bool _seenPc = false; // آخر فحص حالة نجح
   int _player = 0; // أنا لاعب كام (0 = الكمبيوتر لسه ما بلّغش)
   int _players = 0; // كام لاعب متصل دلوقتي
+  int _maxPlayers = 0; // أقصى عدد لعيبة عند الكمبيوتر (لحد ٤، 0 = لسه ما بلّغش)
   bool _padFull = false; // اللاعبين اكتملوا (اتنين قبلي)
   int? _rttMs; // زمن رايح جاي مع الكمبيوتر بالمللي ثانية
   bool _testMode = false; // وضع اختبار الأزرار: عرض بس، من غير إرسال للكمبيوتر
@@ -220,12 +388,48 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   bool _lockR1 = false, _lockR2 = false; // قفل سرعة: الزرار شغال على طول
   double _sens = 1.0, _deadzone = 0.12; // حساسية العصاية + المنطقة الميتة
 
+  // مميزات بمفاتيح تشغيل/إيقاف + حالاتها الحية
+  final FeatureSettings _feat = FeatureSettings();
+  double _tiltX = 0; // عجلة القيادة (بعد التنعيم)
+  double _gyroX = 0, _gyroY = 0; // تصويب بالحركة
+  int _lastSensorMs = 0;
+  String _sensorInfo = ''; // الحساسات موجودة ولا لأ (بيبان في الإعدادات)
+  int _comboBit = -1; // زرار الكومبو المضغوط دلوقتي (-1 = مش شغال)
+  Timer? _comboTimer;
+  DateTime? _comboStartedAt;
+  Map<int, Map<String, List<double>>> _layout = {0: {}, 1: {}};
+  bool _editLayout = false; // وضع ترتيب الأزرار بالسحب
+  double _lastW = 1, _lastH = 1;
+  bool _mouseMode = false; // شاشة الماوس والكيبورد بدل الدراع
+  int _pingCount = 0;
+  // حالة لوحة لمس الماوس
+  final Map<int, Offset> _mousePointers = {};
+  DateTime _mouseDownAt = DateTime.now();
+  double _mouseMoved = 0;
+  int _mouseMaxPointers = 0;
+  final Set<String> _heldModifiers = {};
+  final TextEditingController _mouseText = TextEditingController();
+
   PadProfile get _profile => _profiles[_profileIdx];
   // محاور بعد الحساسية والمنطقة الميتة (دي اللي بتتبعت)
-  double get _slx => shapeAxis(_lx, _sens, _deadzone);
+  // عجلة القيادة بتتزود على العصاية الشمال أفقي، والجيروسكوب على اليمين
+  double get _slx => (_feat.steeringOn
+          ? shapeAxis(_lx, _sens, _deadzone) + _tiltX
+          : shapeAxis(_lx, _sens, _deadzone))
+      .clamp(-1.0, 1.0)
+      .toDouble();
   double get _sly => shapeAxis(_ly, _sens, _deadzone);
-  double get _srx => shapeAxis(_rx, _sens, _deadzone);
-  double get _sry => shapeAxis(_ry, _sens, _deadzone);
+  double get _srx => (_feat.gyroOn
+          ? shapeAxis(_rx, _sens, _deadzone) + _gyroX
+          : shapeAxis(_rx, _sens, _deadzone))
+      .clamp(-1.0, 1.0)
+      .toDouble();
+  double get _sry => (_feat.gyroOn
+          ? shapeAxis(_ry, _sens, _deadzone) + _gyroY
+          : shapeAxis(_ry, _sens, _deadzone))
+      .clamp(-1.0, 1.0)
+      .toDouble();
+  bool _isHidden(int bit) => _feat.hideOn && _feat.hidden.contains(bit);
 
   void _applyProfile(int idx) {
     _profileIdx = idx.clamp(0, _profiles.length - 1).toInt();
@@ -247,7 +451,11 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   }
 
   int get _mask => maskFrom(
-        {for (final e in _held.entries) if (e.value.isNotEmpty) e.key},
+        {
+          for (final e in _held.entries)
+            if (e.value.isNotEmpty) e.key,
+          if (_feat.comboOn && _comboBit >= 0) _comboBit,
+        },
         _remap,
         {if (_lockR1) bR1, if (_lockR2) bR2},
       );
@@ -265,6 +473,13 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) => _pollStatus());
     _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) => _ping());
     _keepScreenOn(true); // الشاشة ما تقفلش أثناء اللعب
+    // قراءات الحساسات (ميل/جيروسكوب) بتيجي من القناة الأصلية
+    kNative.setMethodCallHandler((call) async {
+      if (call.method == 'sensor' && call.arguments is Map) {
+        _onSensor(Map<String, dynamic>.from(call.arguments as Map));
+      }
+      return null;
+    });
     // فحص تحديث بهدوء أول ما يفتح (بانر، مش بيقاطع اللعب)
     WidgetsBinding.instance.addPostFrameCallback(
         (_) => updAutoCheck(context, isIdle: () => mounted));
@@ -278,19 +493,140 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     _sendTimer?.cancel();
     _statusTimer?.cancel();
     _pingTimer?.cancel();
+    _comboTimer?.cancel();
+    _mouseText.dispose();
+    _sensorsStop();
+    _setBrightness(-1);
     _sock?.close();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.resumed) _keepScreenOn(true);
+    if (s == AppLifecycleState.resumed) {
+      _keepScreenOn(true);
+      _sensorsSync();
+      _applyBattery();
+    }
     if (s != AppLifecycleState.resumed) {
       _keepScreenOn(false);
+      _sensorsStop();
+      _setBrightness(-1);
+      _stopCombo();
       // التطبيق اتقفل/اتصغّر: صفّر وبلّغ الكمبيوتر علشان مفيش زرار يعلّق
       _held.clear();
       _lx = _ly = _rx = _ry = 0;
+      _tiltX = _gyroX = _gyroY = 0;
       _sendBye();
+      if (mounted) setState(() {});
+    }
+  }
+
+  // ---------------------------------------------------------- الحساسات
+  void _onSensor(Map<String, dynamic> d) {
+    if (!mounted || _mouseMode) return;
+    double numOf(String k) => d[k] is num ? (d[k] as num).toDouble() : 0;
+    final nowMs = d['t'] is int
+        ? d['t'] as int
+        : DateTime.now().millisecondsSinceEpoch;
+    final dt = _lastSensorMs == 0 ? 0.016 : (nowMs - _lastSensorMs) / 1000.0;
+    _lastSensorMs = nowMs;
+    var changed = false;
+    if (_feat.steeringOn) {
+      final target = tiltAxis(numOf('ax'), _feat.steeringSens, _feat.steeringDz,
+          invert: _feat.steeringInvert);
+      final next = _tiltX + (target - _tiltX) * 0.4; // تنعيم ضد الاهتزاز
+      if ((next - _tiltX).abs() > 0.004) changed = true;
+      _tiltX = next;
+    }
+    if (_feat.gyroOn) {
+      // في الوضع الأفقي: دوران حول محور الشاشة الرأسي = تصويب يمين/شمال،
+      // والميل لفوق/تحت = تصويب فوق/تحت (الاتجاه يتعكس من الإعدادات لو لزم)
+      _gyroX = gyroAxisStep(_gyroX, numOf('gz'), dt, _feat.gyroSens,
+          invert: _feat.gyroInvert);
+      _gyroY = gyroAxisStep(_gyroY, numOf('gy'), dt, _feat.gyroSens,
+          invert: _feat.gyroInvert);
+      changed = true;
+    }
+    if (changed && mounted) setState(() {});
+  }
+
+  Future<void> _sensorsSync() async {
+    final want = (_feat.steeringOn || _feat.gyroOn) && !_mouseMode;
+    if (!want) {
+      _tiltX = _gyroX = _gyroY = 0;
+      await _sensorsStop();
+      return;
+    }
+    try {
+      final r = await kNative.invokeMethod<dynamic>('sensorsStart', {
+        'accel': _feat.steeringOn,
+        'gyro': _feat.gyroOn,
+        'intervalMs': _feat.batterySaver ? 33 : 16,
+      });
+      if (r is Map && mounted) {
+        setState(() {
+          final a = r['accel'] == true, g = r['gyro'] == true;
+          _sensorInfo = 'حساس الميل: ${a ? 'موجود ✓' : 'مش موجود في الموبايل ده'}'
+              ' • الجيروسكوب: ${g ? 'موجود ✓' : 'مش موجود في الموبايل ده'}';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _sensorInfo =
+            'الحساسات مش متاحة في النسخة دي — حدّث التطبيق');
+      }
+    }
+  }
+
+  Future<void> _sensorsStop() async {
+    try {
+      await kNative.invokeMethod('sensorsStop');
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------- توفير البطارية
+  Future<void> _setBrightness(double v) async {
+    try {
+      await kNative.invokeMethod('setBrightness', {'value': v});
+    } catch (_) {}
+  }
+
+  void _applyBattery() {
+    // إضاءة أخفت جوه التطبيق بس (بتترجع عند القفل/التصغير)
+    _setBrightness(_feat.batterySaver ? 0.25 : -1);
+  }
+
+  // ---------------------------------------------------------- الكومبو
+  void _toggleCombo() {
+    if (_comboTimer != null) {
+      _stopCombo();
+      return;
+    }
+    final steps = sanitizeCombo(_feat.combo);
+    if (!_feat.comboOn || steps.isEmpty) return;
+    if (_vibrate) HapticFeedback.mediumImpact();
+    _comboStartedAt = DateTime.now();
+    _comboBit = comboBitAt(steps, 0);
+    setState(() {});
+    _comboTimer = Timer.periodic(const Duration(milliseconds: 10), (_) {
+      final elapsed =
+          DateTime.now().difference(_comboStartedAt!).inMilliseconds;
+      final bit = comboBitAt(steps, elapsed);
+      if (bit < 0) {
+        _stopCombo();
+        return;
+      }
+      if (bit != _comboBit && mounted) setState(() => _comboBit = bit);
+    });
+  }
+
+  void _stopCombo() {
+    _comboTimer?.cancel();
+    _comboTimer = null;
+    _comboStartedAt = null;
+    if (_comboBit != -1) {
+      _comboBit = -1;
       if (mounted) setState(() {});
     }
   }
@@ -307,6 +643,21 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       _vibrate = p.getBool('vibrate') ?? true;
       _gameRumble = p.getBool('game_rumble') ?? true;
       _shape = p.getInt('pad_shape') ?? 0;
+      // مفاتيح المميزات (كلها مقفولة افتراضيًا لحد ما أحمد يشغّلها)
+      _feat.steeringOn = p.getBool('feat_steering') ?? false;
+      _feat.steeringSens = p.getDouble('steering_sens') ?? 1.0;
+      _feat.steeringDz = p.getDouble('steering_dz') ?? 0.08;
+      _feat.steeringInvert = p.getBool('steering_invert') ?? false;
+      _feat.gyroOn = p.getBool('feat_gyro') ?? false;
+      _feat.gyroSens = p.getDouble('gyro_sens') ?? 1.0;
+      _feat.gyroInvert = p.getBool('gyro_invert') ?? false;
+      _feat.comboOn = p.getBool('feat_combo') ?? false;
+      _feat.combo = decodeCombo(p.getString('combo_steps'));
+      _feat.hideOn = p.getBool('feat_hide') ?? false;
+      _feat.hidden = decodeHidden(p.getString('hidden_btns'));
+      _feat.mouseOn = p.getBool('feat_mouse') ?? false;
+      _feat.batterySaver = p.getBool('feat_battery') ?? false;
+      _layout = decodeLayout(p.getString('layout_offsets'));
       final decoded = decodeProfiles(p.getString('profiles'));
       _profiles = decoded.profiles;
       _applyProfile(decoded.active);
@@ -329,6 +680,8 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         _syncProfile();
       }
     });
+    _sensorsSync();
+    _applyBattery();
     _pollStatus();
     if (!_paired) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openSetup(first: true));
@@ -345,6 +698,20 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     await p.setBool('vibrate', _vibrate);
     await p.setBool('game_rumble', _gameRumble);
     await p.setInt('pad_shape', _shape);
+    await p.setBool('feat_steering', _feat.steeringOn);
+    await p.setDouble('steering_sens', _feat.steeringSens);
+    await p.setDouble('steering_dz', _feat.steeringDz);
+    await p.setBool('steering_invert', _feat.steeringInvert);
+    await p.setBool('feat_gyro', _feat.gyroOn);
+    await p.setDouble('gyro_sens', _feat.gyroSens);
+    await p.setBool('gyro_invert', _feat.gyroInvert);
+    await p.setBool('feat_combo', _feat.comboOn);
+    await p.setString('combo_steps', encodeCombo(_feat.combo));
+    await p.setBool('feat_hide', _feat.hideOn);
+    await p.setString('hidden_btns', encodeHidden(_feat.hidden));
+    await p.setBool('feat_mouse', _feat.mouseOn);
+    await p.setBool('feat_battery', _feat.batterySaver);
+    await p.setString('layout_offsets', encodeLayout(_layout));
     _syncProfile();
     await p.setString('profiles', encodeProfiles(_profiles, _profileIdx));
   }
@@ -371,6 +738,14 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     return _sock;
   }
 
+  // أقصى عدد لعيبة بييجي من الكمبيوتر بأي اسم من دول (لحد ٤)
+  int _maxFrom(Map<String, dynamic> d) {
+    for (final k in ['max_players', 'maxPlayers', 'max']) {
+      if (d[k] is int && (d[k] as int) > 0) return d[k] as int;
+    }
+    return _maxPlayers;
+  }
+
   void _onPcPacket(Map<String, dynamic> d) {
     if (!mounted) return;
     switch (d['a2r']) {
@@ -382,6 +757,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           }
           _player = d['player'] is int ? d['player'] as int : _player;
           _players = d['players'] is int ? d['players'] as int : _players;
+          _maxPlayers = _maxFrom(d);
           _padFull = false;
           _seenPc = true;
           if (d['driver'] is bool) _driverOk = d['driver'] as bool;
@@ -390,7 +766,10 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         setState(() {
           _padFull = true;
           _player = 0;
-          _players = d['players'] is int ? d['players'] as int : 2;
+          _maxPlayers = _maxFrom(d);
+          _players = d['players'] is int
+              ? d['players'] as int
+              : (_maxPlayers > 0 ? _maxPlayers : 4);
         });
       case 'padrumble':
         final large = d['large'] is int ? d['large'] as int : 0;
@@ -435,6 +814,8 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   // قياس التأخير: ping UDP كل ثانية، والرد بيجيب رقم اللاعب كمان
   void _ping() {
     if (!_paired || _testMode) return;
+    // توفير بطارية: ping كل ٣ ثواني بدل كل ثانية
+    if (_feat.batterySaver && (++_pingCount % 3 != 0)) return;
     _socket().then((s) {
       try {
         s?.send(
@@ -464,12 +845,15 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       };
 
   void _tick() {
-    if (!_paired || _testMode) return; // وضع الاختبار: عرض بس من غير إرسال
+    if (!_paired || _testMode || _mouseMode || _editLayout) return;
     final now = DateTime.now();
     final body = jsonEncode(_packet());
     // ابعت عند أي تغيير فورًا (لحد 60 مرة/ثانية)، ونبضة كل 250ms علشان الكمبيوتر يعرف إننا عايشين
+    // توفير البطارية: تغييرات بحد أقصى 30/ثانية ونبضة كل ثانية
+    final sinceMs = now.difference(_lastSendAt).inMilliseconds;
     final changed = body != _lastSent;
-    if (!changed && now.difference(_lastSendAt).inMilliseconds < 250) return;
+    if (changed && sinceMs < sendIntervalMs(_feat.batterySaver)) return;
+    if (!changed && sinceMs < heartbeatMs(_feat.batterySaver)) return;
     _lastSent = body;
     _lastSendAt = now;
     _socket().then((s) {
@@ -486,6 +870,58 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           InternetAddress(_ip), kPadPort);
     } catch (_) {}
     _lastSent = '';
+  }
+
+  // ---------------------------------------------------------- ماوس وكيبورد
+  void _sendUdp(Map<String, dynamic> packet) {
+    if (!_paired) return;
+    _socket().then((s) {
+      try {
+        s?.send(utf8.encode(jsonEncode(packet)), InternetAddress(_ip), kPadPort);
+      } catch (_) {}
+    });
+  }
+
+  void _mouseSend({double dx = 0, double dy = 0, int btn = -1,
+          bool down = false, double wheel = 0}) =>
+      _sendUdp(padMousePacket(_token, dx: dx, dy: dy, btn: btn, down: down, wheel: wheel));
+
+  void _keySend(String key, bool down) =>
+      _sendUdp(padKeyPacket(_token, key, down));
+
+  void _textSend(String text) {
+    if (text.isEmpty) return;
+    _sendUdp(padTextPacket(_token, text));
+  }
+
+  void _enterMouseMode() {
+    _sendBye(); // الدراع يتصفّر على الكمبيوتر طول ما إحنا في شاشة الماوس
+    _stopCombo();
+    _held.clear();
+    setState(() => _mouseMode = true);
+    _sensorsSync();
+  }
+
+  void _exitMouseMode() {
+    setState(() => _mouseMode = false);
+    _lastSent = '';
+    _sensorsSync();
+    _ping();
+  }
+
+  void _enterEditLayout() {
+    _sendBye();
+    _stopCombo();
+    _held.clear();
+    setState(() => _editLayout = true);
+  }
+
+  void _exitEditLayout() {
+    setState(() => _editLayout = false);
+    _held.clear();
+    _lastSent = '';
+    _save();
+    _ping();
   }
 
   Future<void> _pollStatus() async {
@@ -509,6 +945,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             _padFull = false;
           }
           if (d['players'] is int) _players = d['players'] as int;
+          _maxPlayers = _maxFrom(d);
         });
       } else if (res.statusCode == 401) {
         setState(() {
@@ -634,6 +1071,9 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           _shape == 1 ? const Color(0xFF050607) : const Color(0xFF101318),
       body: LayoutBuilder(builder: (context, box) {
         final w = box.maxWidth, h = box.maxHeight;
+        _lastW = w;
+        _lastH = h;
+        if (_mouseMode && _feat.mouseOn) return _mouseScreen(w, h);
         final u = math.min(w, h) * _scale; // وحدة قياس
         final face = u * 0.17, dpad = u * 0.135, stick = u * 0.34;
         final real = _shape == 1;
@@ -643,18 +1083,18 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
                 child: CustomPaint(painter: _RealPadPainter(_opacity))),
           // مناطق لمس الكتف الكبيرة على الحافة العلوية (الرسم أصغر منها)
           Positioned(left: 0, top: 0, width: w * 0.27, height: h * 0.17,
-              child: _shoulderZone('L2', bL2, u, false)),
+              child: _isHidden(bL2) ? const SizedBox.shrink() : _shoulderZone('L2', bL2, u, false)),
           Positioned(left: 0, top: h * 0.17, width: w * 0.22, height: h * 0.15,
-              child: _shoulderZone('L1', bL1, u, false)),
+              child: _isHidden(bL1) ? const SizedBox.shrink() : _shoulderZone('L1', bL1, u, false)),
           Positioned(right: 0, top: 0, width: w * 0.27, height: h * 0.17,
-              child: _shoulderZone('R2', bR2, u, true)),
+              child: _isHidden(bR2) ? const SizedBox.shrink() : _shoulderZone('R2', bR2, u, true)),
           Positioned(right: 0, top: h * 0.17, width: w * 0.22, height: h * 0.15,
-              child: _shoulderZone('R1', bR1, u, true)),
+              child: _isHidden(bR1) ? const SizedBox.shrink() : _shoulderZone('R1', bR1, u, true)),
           // قفل السرعة جنب R1 وR2 — دوسة يقفل شغال على طول، ودوسة يفك
           Positioned(right: w * 0.275, top: h * 0.02,
-              child: _lockBtn(bR2, _lockR2, u)),
+              child: _isHidden(bR2) ? const SizedBox.shrink() : _lockBtn(bR2, _lockR2, u)),
           Positioned(right: w * 0.225, top: h * 0.185,
-              child: _lockBtn(bR1, _lockR1, u)),
+              child: _isHidden(bR1) ? const SizedBox.shrink() : _lockBtn(bR1, _lockR1, u)),
           // شريط الحالة فوق في النص
           Positioned(
             top: 6, left: w * 0.30, right: w * 0.30,
@@ -676,58 +1116,67 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
                 _save();
                 if (_vibrate) HapticFeedback.selectionClick();
               }),
-              IconButton(
-                icon: const Icon(Icons.settings,
-                    color: Colors.white54, size: 22),
-                onPressed: () => _openSetup(),
-                visualDensity: VisualDensity.compact,
+              if (_feat.mouseOn) ...[
+                const SizedBox(width: 6),
+                _quickChip('ماوس وكيبورد', Icons.mouse, _enterMouseMode),
+              ],
+              GestureDetector(
+                onLongPress: _enterEditLayout,
+                child: IconButton(
+                  icon: const Icon(Icons.settings,
+                      color: Colors.white54, size: 22),
+                  onPressed: () => _openSetup(),
+                  visualDensity: VisualDensity.compact,
+                ),
               ),
             ]),
           ),
           if (!real) ...[
             // الأسهم شمال
-            Positioned(left: w * 0.045, top: h * 0.34, child: _dpad(dpad)),
+            Positioned(left: w * 0.045, top: h * 0.34, child: _draggable('dpad', 'الأسهم', _dpad(dpad))),
             // أزرار بلايستيشن يمين (معيّن)
-            Positioned(right: w * 0.045, top: h * 0.30, child: _faceButtons(face)),
+            Positioned(right: w * 0.045, top: h * 0.30, child: _draggable('face', 'أزرار بلايستيشن', _faceButtons(face))),
             // العصايتين تحت
             Positioned(left: w * 0.20, bottom: h * 0.045,
-                child: _stick(stick, true)),
+                child: _draggable('lstick', 'عصاية شمال', _stick(stick, true))),
             Positioned(right: w * 0.20, bottom: h * 0.045,
-                child: _stick(stick, false)),
+                child: _draggable('rstick', 'عصاية يمين', _stick(stick, false))),
             // Select / PS / Start في النص تحت
             Positioned(
               bottom: h * 0.05, left: w * 0.40, right: w * 0.40,
-              child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+              child: _draggable('center', 'SELECT/PS/START',
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
                 _smallBtn('SELECT', bSelect, u),
                 _smallBtn('PS', bPs, u),
                 _smallBtn('START', bStart, u),
-              ]),
+              ])),
             ),
             // L3 / R3 صغيرين جنب العصايات
             Positioned(left: w * 0.20 + stick + 6, bottom: h * 0.045,
-                child: _smallBtn('L3', bL3, u)),
+                child: _draggable('l3', 'L3', _smallBtn('L3', bL3, u))),
             Positioned(right: w * 0.20 + stick + 6, bottom: h * 0.045,
-                child: _smallBtn('R3', bR3, u)),
+                child: _draggable('r3', 'R3', _smallBtn('R3', bR3, u))),
           ] else ...[
             // الشكل الحقيقي: الأماكن الطبيعية على جسم الدراع المرسوم
-            Positioned(left: w * 0.085, top: h * 0.335, child: _dpad(dpad)),
-            Positioned(right: w * 0.085, top: h * 0.30, child: _faceButtons(face)),
+            Positioned(left: w * 0.085, top: h * 0.335, child: _draggable('dpad', 'الأسهم', _dpad(dpad))),
+            Positioned(right: w * 0.085, top: h * 0.30, child: _draggable('face', 'أزرار بلايستيشن', _faceButtons(face))),
             Positioned(left: w * 0.235, bottom: h * 0.075,
-                child: _stick(stick, true)),
+                child: _draggable('lstick', 'عصاية شمال', _stick(stick, true))),
             Positioned(right: w * 0.235, bottom: h * 0.075,
-                child: _stick(stick, false)),
+                child: _draggable('rstick', 'عصاية يمين', _stick(stick, false))),
             Positioned(
               top: h * 0.36, left: w * 0.40, right: w * 0.40,
-              child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+              child: _draggable('center', 'SELECT/PS/START',
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
                 _smallBtn('SELECT', bSelect, u),
                 _smallBtn('PS', bPs, u),
                 _smallBtn('START', bStart, u),
-              ]),
+              ])),
             ),
             Positioned(left: w * 0.235 + stick + 6, bottom: h * 0.075,
-                child: _smallBtn('L3', bL3, u)),
+                child: _draggable('l3', 'L3', _smallBtn('L3', bL3, u))),
             Positioned(right: w * 0.235 + stick + 6, bottom: h * 0.075,
-                child: _smallBtn('R3', bR3, u)),
+                child: _draggable('r3', 'R3', _smallBtn('R3', bR3, u))),
           ],
           // بانر التحديث فوق في النص (تحت أزرار التبديل السريع)
           Positioned(
@@ -735,9 +1184,307 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             child: const Directionality(
                 textDirection: TextDirection.rtl, child: UpdBannerBar()),
           ),
+          // زرار الكومبو — بيظهر بس لو الميزة شغالة
+          if (_feat.comboOn && !_editLayout)
+            Positioned(
+              bottom: h * 0.17, left: w * 0.42, right: w * 0.42,
+              child: Center(child: _comboBtn(u)),
+            ),
+          if (_editLayout) _editBanner(w, h),
           if (_testMode) _testOverlay(w, h),
         ]);
       }),
+    );
+  }
+
+  // مجموعة أزرار قابلة للسحب في وضع الترتيب — الإزاحة نسبة من الشاشة
+  // وبتتحفظ لكل شكل لوحده. بره وضع الترتيب بتتطبق الإزاحة بس.
+  Widget _draggable(String id, String label, Widget child) {
+    final off = _layout[_shape]?[id] ?? const [0.0, 0.0];
+    final moved = Transform.translate(
+        offset: Offset(off[0] * _lastW, off[1] * _lastH), child: child);
+    if (!_editLayout) return moved;
+    return Transform.translate(
+      offset: Offset(off[0] * _lastW, off[1] * _lastH),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanUpdate: (d) {
+          setState(() {
+            final cur = _layout[_shape]?[id] ?? [0.0, 0.0];
+            _layout[_shape] ??= {};
+            _layout[_shape]![id] = [
+              (cur[0] + d.delta.dx / _lastW).clamp(-0.4, 0.4).toDouble(),
+              (cur[1] + d.delta.dy / _lastH).clamp(-0.4, 0.4).toDouble(),
+            ];
+          });
+        },
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border.all(color: const Color(0xFFA0FF3C), width: 1.6),
+            borderRadius: BorderRadius.circular(14),
+            color: const Color(0xFFA0FF3C).withValues(alpha: 0.08),
+          ),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: const BoxDecoration(
+                color: Color(0xFFA0FF3C),
+                borderRadius: BorderRadius.vertical(bottom: Radius.circular(8)),
+              ),
+              child: Text('⠿ $label',
+                  style: const TextStyle(
+                      color: Colors.black87,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold)),
+            ),
+            IgnorePointer(child: child),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _editBanner(double w, double h) {
+    return Positioned(
+      top: 74, left: w * 0.22, right: w * 0.22,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.85),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0xFFA0FF3C)),
+        ),
+        child: Directionality(
+          textDirection: TextDirection.rtl,
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            const Flexible(
+              child: Text('ترتيب الأزرار — اسحب كل مجموعة لمكانها (بيتحفظ للشكل ده)',
+                  style: TextStyle(color: Colors.white, fontSize: 12.5)),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: () {
+                setState(() => _layout[_shape] = {});
+                _save();
+              },
+              child: const Text('رجوع للأصلي'),
+            ),
+            const SizedBox(width: 6),
+            FilledButton(
+              onPressed: _exitEditLayout,
+              child: const Text('حفظ وخلصت'),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _comboBtn(double u) {
+    final running = _comboTimer != null;
+    final empty = _feat.combo.isEmpty;
+    return GestureDetector(
+      onTap: empty ? () => _openSetup() : _toggleCombo,
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: u * 0.045, vertical: u * 0.022),
+        decoration: BoxDecoration(
+          color: running
+              ? const Color(0xFFA0FF3C)
+              : Colors.white24.withValues(alpha: _opacity * 0.4),
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+              color: running ? const Color(0xFFA0FF3C) : Colors.white54,
+              width: running ? 2.4 : 1.4),
+        ),
+        child: Text(
+          empty
+              ? 'كومبو — اعمله من الإعدادات'
+              : running
+                  ? 'الكومبو شغال… دوس للإيقاف'
+                  : 'كومبو ⚡',
+          style: TextStyle(
+              color: running ? Colors.black87 : Colors.white,
+              fontWeight: FontWeight.bold,
+              fontSize: u * 0.034),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------- شاشة الماوس والكيبورد
+  Widget _mouseScreen(double w, double h) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+          child: Row(children: [
+            _quickChip('رجوع للدراع', Icons.sports_esports, _exitMouseMode),
+            const SizedBox(width: 8),
+            Expanded(child: _statusBar()),
+          ]),
+        ),
+        Expanded(
+          flex: 5,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (e) {
+                if (_mousePointers.isEmpty) {
+                  _mouseDownAt = DateTime.now();
+                  _mouseMoved = 0;
+                  _mouseMaxPointers = 0;
+                }
+                _mousePointers[e.pointer] = e.localPosition;
+                if (_mousePointers.length > _mouseMaxPointers) {
+                  _mouseMaxPointers = _mousePointers.length;
+                }
+              },
+              onPointerMove: (e) {
+                final prev = _mousePointers[e.pointer];
+                if (prev == null) return;
+                final d = e.localPosition - prev;
+                _mousePointers[e.pointer] = e.localPosition;
+                _mouseMoved += d.distance;
+                if (_mousePointers.length >= 2) {
+                  // سحب بإصبعين = سكرول
+                  if (d.dy.abs() > 0.5) _mouseSend(wheel: -d.dy / 12);
+                } else {
+                  _mouseSend(dx: d.dx * 1.8, dy: d.dy * 1.8);
+                }
+              },
+              onPointerUp: (e) {
+                _mousePointers.remove(e.pointer);
+                if (_mousePointers.isNotEmpty) return;
+                final quick =
+                    DateTime.now().difference(_mouseDownAt).inMilliseconds < 260;
+                if (quick && _mouseMoved < 14) {
+                  // دوسة = كليك شمال، دوسة بإصبعين = كليك يمين
+                  final btn = _mouseMaxPointers >= 2 ? 1 : 0;
+                  _mouseSend(btn: btn, down: true);
+                  Timer(const Duration(milliseconds: 70),
+                      () => _mouseSend(btn: btn, down: false));
+                  if (_vibrate) HapticFeedback.lightImpact();
+                }
+              },
+              onPointerCancel: (e) => _mousePointers.remove(e.pointer),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white24),
+                ),
+                alignment: Alignment.center,
+                child: const Text(
+                    'لوحة لمس — حرّك صباعك يحرّك مؤشر الكمبيوتر\n'
+                    'دوسة = كليك شمال • دوسة بإصبعين = كليك يمين • سحب بإصبعين = سكرول',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white38, fontSize: 13)),
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+          child: Row(children: [
+            Expanded(child: _mouseHoldBtn('كليك شمال (امسك للسحب)', 0)),
+            const SizedBox(width: 8),
+            Expanded(child: _mouseHoldBtn('كليك يمين', 1)),
+          ]),
+        ),
+        // مفاتيح خاصة: المعدِّلات (Ctrl/Alt/Shift/Win) بتتثبت بدوسة وتتفك بدوسة
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          child: Wrap(spacing: 6, runSpacing: 6, children: [
+            for (final e in kSpecialKeys.entries) _specialKeyBtn(e.key, e.value),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                controller: _mouseText,
+                decoration: const InputDecoration(
+                  labelText: 'اكتب هنا وابعت للكمبيوتر',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onSubmitted: (v) {
+                  _textSend(v);
+                  _mouseText.clear();
+                },
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: () {
+                _textSend(_mouseText.text);
+                _mouseText.clear();
+              },
+              child: const Text('ابعت النص'),
+            ),
+          ]),
+        ),
+      ]),
+    );
+  }
+
+  Widget _mouseHoldBtn(String label, int btn) {
+    return Listener(
+      onPointerDown: (_) {
+        _mouseSend(btn: btn, down: true);
+        if (_vibrate) HapticFeedback.lightImpact();
+      },
+      onPointerUp: (_) => _mouseSend(btn: btn, down: false),
+      onPointerCancel: (_) => _mouseSend(btn: btn, down: false),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.white10,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white24),
+        ),
+        alignment: Alignment.center,
+        child: Text(label, style: const TextStyle(color: Colors.white70)),
+      ),
+    );
+  }
+
+  Widget _specialKeyBtn(String key, String label) {
+    final held = _heldModifiers.contains(key);
+    return GestureDetector(
+      onTap: () {
+        if (kModifierKeys.contains(key)) {
+          setState(() {
+            if (held) {
+              _heldModifiers.remove(key);
+              _keySend(key, false);
+            } else {
+              _heldModifiers.add(key);
+              _keySend(key, true);
+            }
+          });
+        } else {
+          _keySend(key, true);
+          Timer(const Duration(milliseconds: 90), () => _keySend(key, false));
+        }
+        if (_vibrate) HapticFeedback.lightImpact();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+        decoration: BoxDecoration(
+          color: held ? const Color(0xFFA0FF3C) : Colors.white10,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+              color: held ? const Color(0xFFA0FF3C) : Colors.white24),
+        ),
+        child: Text(label,
+            style: TextStyle(
+                color: held ? Colors.black87 : Colors.white70,
+                fontWeight: FontWeight.bold)),
+      ),
     );
   }
 
@@ -809,14 +1556,14 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     final ok = _paired && _seenPc && _driverOk;
     final warn = _paired && _seenPc && !_driverOk;
     final color = ok ? Colors.greenAccent : (warn ? Colors.amber : Colors.redAccent);
-    final who = _player > 0 ? ' • لاعب $_player' : '';
+    final who = _player > 0 ? ' • ${playerLabel(_player, _maxPlayers)}' : '';
     final lag = _rttMs != null && _seenPc ? ' • ${_rttMs}ms' : '';
     final text = _testMode
         ? 'وضع اختبار الأزرار (من غير إرسال)'
         : !_paired
             ? 'مش مربوط — دوس ⚙ واربط الكمبيوتر'
             : _padFull
-                ? 'اللاعبين اكتملوا على الكمبيوتر (2) — استنى حد يفصل'
+                ? 'اللاعبين اكتملوا على الكمبيوتر${_maxPlayers > 0 ? ' ($_maxPlayers)' : ''} — استنى حد يفصل'
                 : !_seenPc
                     ? 'مش شايف الكمبيوتر — نفس الواي فاي؟'
                     : !_driverOk
@@ -962,6 +1709,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   }
 
   Widget _smallBtn(String label, int bit, double u) {
+    if (_isHidden(bit)) return SizedBox(width: u * 0.09, height: u * 0.05);
     final down = (_held[bit]?.isNotEmpty) ?? false;
     return Listener(
       onPointerDown: (e) => _press(bit, e.pointer, true),
@@ -984,7 +1732,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   }
 
   Widget _dpad(double s) {
-    Widget cell(int? bit, IconData? icon) => bit == null
+    Widget cell(int? bit, IconData? icon) => bit == null || _isHidden(bit)
         ? SizedBox(width: s, height: s)
         : _btn(bit, s, Icon(icon, color: Colors.white, size: s * 0.55),
             round: false);
@@ -1003,11 +1751,13 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
 
   Widget _faceButtons(double s) {
     // مثلث فوق (أخضر)، دايرة يمين (أحمر)، إكس تحت (أزرق)، مربع شمال (وردي)
-    Widget fb(int bit, String glyph, Color c) => _btn(
-          bit, s,
-          Text(glyph, style: TextStyle(color: c, fontSize: s * 0.52, fontWeight: FontWeight.bold)),
-          ring: c,
-        );
+    Widget fb(int bit, String glyph, Color c) => _isHidden(bit)
+        ? SizedBox(width: s, height: s)
+        : _btn(
+            bit, s,
+            Text(glyph, style: TextStyle(color: c, fontSize: s * 0.52, fontWeight: FontWeight.bold)),
+            ring: c,
+          );
     return Column(mainAxisSize: MainAxisSize.min, children: [
       Row(mainAxisSize: MainAxisSize.min,
           children: [SizedBox(width: s), fb(bTriangle, '△', const Color(0xFF3DDC84)), SizedBox(width: s)]),
@@ -1022,8 +1772,13 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   }
 
   Widget _stick(double size, bool left) {
-    final x = left ? _lx : _rx;
-    final y = left ? _ly : _ry;
+    // العرض بيبين تأثير الميل/الجيروسكوب على العصاية كمان
+    final x = left
+        ? (_lx + (_feat.steeringOn ? _tiltX : 0)).clamp(-1.0, 1.0).toDouble()
+        : (_rx + (_feat.gyroOn ? _gyroX : 0)).clamp(-1.0, 1.0).toDouble();
+    final y = left
+        ? _ly
+        : (_ry + (_feat.gyroOn ? _gyroY : 0)).clamp(-1.0, 1.0).toDouble();
     final r = size / 2;
     return _Stick(
       size: size,
@@ -1070,7 +1825,24 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             });
             _save();
           },
-          player: _player, players: _players, rttMs: _rttMs,
+          player: _player, players: _players, maxPlayers: _maxPlayers,
+          rttMs: _rttMs,
+          feat: _feat,
+          sensorInfo: _sensorInfo,
+          onFeat: () {
+            // أي مفتاح اتغيّر: طبّق فورًا واحفظ
+            if (!_feat.comboOn) _stopCombo();
+            if (!_feat.mouseOn && _mouseMode) _mouseMode = false;
+            setState(() {});
+            _sensorsSync();
+            _applyBattery();
+            _save();
+          },
+          onEditLayout: _enterEditLayout,
+          onResetLayout: () {
+            setState(() => _layout[_shape] = {});
+            _save();
+          },
           onTest: () {
             _sendBye();
             setState(() { _testMode = true; _lastTestBit = -1; });
@@ -1307,9 +2079,14 @@ class _SetupDialog extends StatefulWidget {
   final List<PadProfile> profiles;
   final int profileIdx;
   final void Function(List<PadProfile>, int) onProfiles;
-  final int player, players;
+  final int player, players, maxPlayers;
   final int? rttMs;
   final VoidCallback onTest;
+  final FeatureSettings feat;
+  final String sensorInfo;
+  final VoidCallback onFeat;
+  final VoidCallback onEditLayout;
+  final VoidCallback onResetLayout;
   const _SetupDialog({
     required this.paired, required this.pcName, required this.ip,
     required this.driverOk, required this.driverWhy, required this.seenPc,
@@ -1320,8 +2097,11 @@ class _SetupDialog extends StatefulWidget {
     required this.gameRumble, required this.onGameRumble,
     required this.profiles, required this.profileIdx,
     required this.onProfiles,
-    required this.player, required this.players, required this.rttMs,
+    required this.player, required this.players, required this.maxPlayers,
+    required this.rttMs,
     required this.onTest,
+    required this.feat, required this.sensorInfo, required this.onFeat,
+    required this.onEditLayout, required this.onResetLayout,
   });
   @override
   State<_SetupDialog> createState() => _SetupDialogState();
@@ -1347,6 +2127,34 @@ class _SetupDialogState extends State<_SetupDialog> {
   late double _sens = _profiles[_pIdx].sens;
   late double _deadzone = _profiles[_pIdx].deadzone;
   final _profileName = TextEditingController();
+  FeatureSettings get _f => widget.feat;
+
+  void _featChanged() {
+    setState(() {});
+    widget.onFeat();
+  }
+
+  Widget _section(String title) => Padding(
+        padding: const EdgeInsets.only(top: 14, bottom: 2),
+        child: Text(title,
+            style: const TextStyle(
+                fontWeight: FontWeight.bold, fontSize: 16,
+                color: Color(0xFFA0FF3C))),
+      );
+
+  Widget _featSwitch(String title, String subtitle, bool value,
+          void Function(bool) onChanged) =>
+      SwitchListTile(
+        title: Text(title),
+        subtitle: Text(subtitle,
+            style: const TextStyle(color: Colors.white54, fontSize: 12)),
+        value: value,
+        dense: true,
+        onChanged: (v) {
+          onChanged(v);
+          _featChanged();
+        },
+      );
 
   void _loadProfileLocals() {
     final pr = _profiles[_pIdx];
@@ -1438,7 +2246,7 @@ class _SetupDialogState extends State<_SetupDialog> {
               ),
               if (widget.player > 0 || widget.rttMs != null)
                 Text(
-                    '${widget.player > 0 ? 'إنت لاعب ${widget.player}' : ''}'
+                    '${widget.player > 0 ? 'إنت ${playerLabel(widget.player, widget.maxPlayers)}' : ''}'
                     '${widget.players > 1 ? ' (متصل ${widget.players} لاعبين)' : ''}'
                     '${widget.rttMs != null ? ' • التأخير ${widget.rttMs}ms' : ''}',
                     style: const TextStyle(color: Colors.white70)),
@@ -1493,6 +2301,7 @@ class _SetupDialogState extends State<_SetupDialog> {
               Text(_msg, style: const TextStyle(color: Colors.amber)),
             ],
             const Divider(height: 28),
+            _section('الشكل والعرض'),
             Text('حجم الأزرار: ${(_scale * 100).round()}%'),
             Slider(value: _scale, min: 0.75, max: 1.25,
                 onChanged: (v) { setState(() => _scale = v);
@@ -1501,6 +2310,10 @@ class _SetupDialogState extends State<_SetupDialog> {
             Slider(value: _opacity, min: 0.35, max: 1.0,
                 onChanged: (v) { setState(() => _opacity = v);
                   widget.onSettings(_scale, _opacity, _vibrate); }),
+            _featSwitch('توفير البطارية',
+                'إرسال أبطأ (30/ثانية) ونبضة أطول وإضاءة أخفت جوه التطبيق',
+                _f.batterySaver, (v) => _f.batterySaver = v),
+            _section('الاهتزاز'),
             SwitchListTile(
               title: const Text('اهتزاز عند الضغط'),
               value: _vibrate, dense: true,
@@ -1547,6 +2360,139 @@ class _SetupDialogState extends State<_SetupDialog> {
             ]),
             const Text('اختبار الأزرار بيبين كل زرار وعصاية لحظيًا من غير ما يبعت للكمبيوتر.',
                 style: TextStyle(color: Colors.white54, fontSize: 12)),
+            _section('الحركة (ميل وجيروسكوب)'),
+            if (widget.sensorInfo.isNotEmpty)
+              Text(widget.sensorInfo,
+                  style: const TextStyle(color: Colors.white54, fontSize: 12)),
+            _featSwitch('عجلة قيادة بالميل',
+                'ميل الموبايل يمين/شمال يحرّك العصاية الشمال أفقيًا',
+                _f.steeringOn, (v) => _f.steeringOn = v),
+            if (_f.steeringOn) ...[
+              Text('حساسية الميل: ${(_f.steeringSens * 100).round()}%'),
+              Slider(value: _f.steeringSens, min: 0.5, max: 2.0,
+                  onChanged: (v) { _f.steeringSens = v; _featChanged(); }),
+              Text('منطقة ميتة للميل: ${(_f.steeringDz * 100).round()}%'),
+              Slider(value: _f.steeringDz, min: 0.0, max: 0.3,
+                  onChanged: (v) { _f.steeringDz = v; _featChanged(); }),
+              _featSwitch('عكس اتجاه الميل', 'لو الميل بيروح العكس شغّل دي',
+                  _f.steeringInvert, (v) => _f.steeringInvert = v),
+            ],
+            _featSwitch('تصويب بالحركة (جيروسكوب)',
+                'حركة الموبايل تحرّك العصاية اليمين للتصويب',
+                _f.gyroOn, (v) => _f.gyroOn = v),
+            if (_f.gyroOn) ...[
+              Text('حساسية التصويب: ${(_f.gyroSens * 100).round()}%'),
+              Slider(value: _f.gyroSens, min: 0.2, max: 3.0,
+                  onChanged: (v) { _f.gyroSens = v; _featChanged(); }),
+              _featSwitch('عكس اتجاه التصويب', 'لو التصويب بيروح العكس شغّل دي',
+                  _f.gyroInvert, (v) => _f.gyroInvert = v),
+            ],
+            _section('الكومبو'),
+            _featSwitch('زرار كومبو في شاشة الدراع',
+                'دوسة واحدة تنفذ سلسلة أزرار بتوقيتاتها',
+                _f.comboOn, (v) => _f.comboOn = v),
+            if (_f.comboOn) ...[
+              if (_f.combo.isEmpty)
+                const Text('لسه مفيش خطوات — زوّد أول خطوة تحت',
+                    style: TextStyle(color: Colors.amber, fontSize: 12.5)),
+              for (var i = 0; i < _f.combo.length; i++)
+                Row(children: [
+                  Text('${i + 1}.'),
+                  const SizedBox(width: 6),
+                  DropdownButton<int>(
+                    value: _f.combo[i].bit,
+                    items: [
+                      for (final b in [...kBtnNames.keys, bPs])
+                        DropdownMenuItem(
+                            value: b,
+                            child: Text(kBtnNames[b] ?? 'PS')),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      _f.combo[i].bit = v;
+                      _featChanged();
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Slider(
+                      value: _f.combo[i].ms.toDouble(),
+                      min: 30, max: 1000, divisions: 97,
+                      label: '${_f.combo[i].ms}ms',
+                      onChanged: (v) {
+                        _f.combo[i].ms = v.round();
+                        _featChanged();
+                      },
+                    ),
+                  ),
+                  Text('${_f.combo[i].ms}ms',
+                      style: const TextStyle(fontSize: 12)),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline, size: 20),
+                    tooltip: 'امسح الخطوة',
+                    onPressed: () {
+                      _f.combo.removeAt(i);
+                      _featChanged();
+                    },
+                  ),
+                ]),
+              Row(children: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.add, size: 18),
+                  label: const Text('زوّد خطوة'),
+                  onPressed: _f.combo.length >= kComboMaxSteps
+                      ? null
+                      : () {
+                          _f.combo.add(ComboStep(bCross, 150));
+                          _featChanged();
+                        },
+                ),
+                const SizedBox(width: 8),
+                if (_f.combo.isNotEmpty)
+                  Text('المجموع ${(comboTotalMs(_f.combo) / 1000).toStringAsFixed(1)} ثانية',
+                      style: const TextStyle(color: Colors.white54, fontSize: 12)),
+              ]),
+            ],
+            _section('ترتيب وإخفاء الأزرار'),
+            Row(children: [
+              OutlinedButton.icon(
+                icon: const Icon(Icons.drag_indicator, size: 18),
+                label: const Text('رتّب الأزرار بالسحب'),
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  widget.onEditLayout();
+                },
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: widget.onResetLayout,
+                child: const Text('رجوع للأصلي'),
+              ),
+            ]),
+            const Text('الترتيب بيتحفظ لكل شكل لوحده، أو دوس مطوّل على ⚙ في شاشة الدراع.',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+            _featSwitch('إخفاء أزرار',
+                'اخفي أزرار مش بتستخدمها من شاشة الدراع',
+                _f.hideOn, (v) => _f.hideOn = v),
+            if (_f.hideOn)
+              for (final b in [...kBtnNames.keys, bPs])
+                SwitchListTile(
+                  title: Text('إظهار ${kBtnNames[b] ?? 'PS'}'),
+                  value: !_f.hidden.contains(b),
+                  dense: true,
+                  onChanged: (show) {
+                    if (show) {
+                      _f.hidden.remove(b);
+                    } else {
+                      _f.hidden.add(b);
+                    }
+                    _featChanged();
+                  },
+                ),
+            _section('ماوس وكيبورد'),
+            _featSwitch('شاشة ماوس وكيبورد',
+                'زرار في شاشة الدراع يفتح لوحة لمس وكتابة للكمبيوتر',
+                _f.mouseOn, (v) => _f.mouseOn = v),
             const Divider(height: 28),
             const Text('بروفايل اللعبة',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
