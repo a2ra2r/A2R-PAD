@@ -18,6 +18,57 @@ const kVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0+1');
 // قناة أصلية بسيطة (من غير مكتبات): FLAG_KEEP_SCREEN_ON + اهتزاز بأمبليتيود
 const kNative = MethodChannel('a2r_pad/native');
 
+// ملف لوج زي Home: خطوات الاكتشاف والربط والاتصال والأخطاء بتتكتب في
+// a2r-pad.log (آخر ~256KB) ويتفتح ويتبعت من الإعدادات. من غير توكنات.
+class PadLog {
+  static final List<String> lines = [];
+  static String? _path;
+  static Future<void> _chain = Future.value();
+
+  static Future<String> path() async {
+    if (_path != null) return _path!;
+    try {
+      _path = await kNative.invokeMethod<String>('logPath');
+    } catch (_) {}
+    _path ??= '${Directory.systemTemp.path}/a2r-pad.log';
+    return _path!;
+  }
+
+  static void log(String msg) {
+    final now = DateTime.now();
+    final ts = '${now.year}-${now.month.toString().padLeft(2, '0')}-'
+        '${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:'
+        '${now.minute.toString().padLeft(2, '0')}:'
+        '${now.second.toString().padLeft(2, '0')}';
+    final line = '$ts ${padLogSanitize(msg)}';
+    lines.add(line);
+    if (lines.length > 400) lines.removeRange(0, lines.length - 400);
+    _chain = _chain.then((_) async {
+      try {
+        final f = File(await path());
+        await f.parent.create(recursive: true);
+        await f.writeAsString('$line\n', mode: FileMode.append, flush: true);
+        if (await f.length() > 256 * 1024) {
+          final txt = await f.readAsString();
+          await f.writeAsString(txt.substring(txt.length - 128 * 1024));
+        }
+      } catch (_) {}
+    });
+  }
+
+  static Future<String> readAll() async {
+    await _chain;
+    try {
+      final f = File(await path());
+      if (await f.exists()) return await f.readAsString();
+    } catch (_) {}
+    return lines.join('\n');
+  }
+}
+
+void padLog(String msg) => PadLog.log(msg);
+
 // ترتيب البتات — لازم يطابق PAD_BITS في pc_agent.py
 const bSquare = 0, bCross = 1, bCircle = 2, bTriangle = 3;
 const bL1 = 4, bR1 = 5, bL2 = 6, bR2 = 7;
@@ -300,6 +351,10 @@ const kSpecialKeys = <String, String>{
   'ctrl': 'Ctrl', 'alt': 'Alt', 'shift': 'Shift', 'win': 'Win',
 };
 const kModifierKeys = {'ctrl', 'alt', 'shift', 'win'};
+// تنضيف سطر اللوج: مفيش توكنات ولا أسرار في ملف يتبعت للتشخيص
+String padLogSanitize(String msg) =>
+    msg.replaceAll(RegExp(r'\b[0-9a-fA-F]{32,}\b'), '***');
+
 // === PURE END ===
 
 // مفاتيح تشغيل/إيقاف المميزات — كل ميزة ليها مفتاح واضح في الإعدادات،
@@ -504,6 +559,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    padLog('A2R PAD فتح v$kVersion');
     _load();
     _sendTimer = Timer.periodic(const Duration(milliseconds: 16), (_) => _tick());
     _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) => _pollStatus());
@@ -1019,6 +1075,9 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         if (mounted) setState(() => _pairMsg = 'بدوّر على الكمبيوتر…');
         final found = await _discover();
         if (!mounted || _paired) break;
+        padLog(found.isEmpty
+            ? 'اكتشاف: ملقيتش كمبيوتر، هدوّر تاني'
+            : 'اكتشاف: لقيت ${found.length} كمبيوتر (${found.map((f) => f.ip).join('، ')})');
         if (found.isEmpty) {
           setState(() => _pairMsg =
               'مش لاقي الكمبيوتر — نفس الواي فاي؟ وA2R PC شغال ومحدّث؟ بدوّر تاني…');
@@ -1149,6 +1208,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
 
   // ربط من غير كود: طلب للكمبيوتر، موافقة مرة واحدة عليه، وبعدها تلقائي
   Future<String?> _pair(String ip, {bool quick = false}) async {
+    padLog('ربط: بطلب من $ip${quick ? ' (سريع)' : ' — مستني موافقة الكمبيوتر'}');
     final deadline = DateTime.now().add(Duration(seconds: quick ? 6 : 125));
     while (DateTime.now().isBefore(deadline)) {
       try {
@@ -1167,19 +1227,23 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             _pcName = (d['name'] ?? '').toString();
           });
           await _save();
+          padLog('ربط: اتوافق واتربط بـ $ip ✓');
           _relaySync();
           _pollStatus();
           return null;
         }
         if (quick && d['state'] == 'asking') return 'asking';
         if (d['state'] == 'rejected') {
+          padLog('ربط: الكمبيوتر رفض');
           return 'الكمبيوتر رفض الربط — دوس اربط تاني ووافق على الكمبيوتر';
         }
-      } catch (_) {
+      } catch (e) {
+        padLog('ربط: مش عارف أوصل لـ $ip ($e)');
         return 'مش عارف أوصل للكمبيوتر — اتأكد إن الموبايل والكمبيوتر على نفس الواي فاي وإن A2R PC شغال ومحدّث';
       }
       await Future.delayed(const Duration(seconds: 2));
     }
+    padLog('ربط: مفيش موافقة من $ip لحد ما المهلة خلصت');
     return 'مفيش موافقة من الكمبيوتر — افتح A2R PC ووافق على طلب الربط';
   }
 
@@ -2440,6 +2504,53 @@ class _SetupDialogState extends State<_SetupDialog> {
     _emitProfiles();
   }
 
+  Future<void> _showLog() async {
+    final txt = await PadLog.readAll();
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('لوج A2R PAD'),
+          content: SizedBox(
+            width: 520,
+            height: MediaQuery.of(ctx).size.height * 0.7,
+            child: SingleChildScrollView(
+              child: SelectableText(txt.isEmpty ? 'اللوج فاضي لسه' : txt,
+                  style: const TextStyle(fontSize: 12)),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Clipboard.setData(ClipboardData(text: txt)),
+              child: const Text('انسخ'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('اقفل'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _shareLog() async {
+    padLog('اتطلب بعث اللوج من الإعدادات');
+    final path = await PadLog.path();
+    await PadLog.readAll(); // يضمن إن آخر سطور اتكتبت في الملف
+    try {
+      await kNative.invokeMethod('shareLog', {'path': path});
+    } catch (_) {
+      final txt = await PadLog.readAll();
+      await Clipboard.setData(ClipboardData(text: txt));
+      if (mounted) {
+        setState(() => _msg = 'اللوج اتنسخ — الصقه وابعتّه');
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -2619,6 +2730,22 @@ class _SetupDialogState extends State<_SetupDialog> {
               ),
             ]),
             const Text('اختبار الأزرار بيبين كل زرار وعصاية لحظيًا من غير ما يبعت للكمبيوتر.',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+            const SizedBox(height: 10),
+            Row(children: [
+              OutlinedButton.icon(
+                icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                label: const Text('شوف اللوج'),
+                onPressed: _showLog,
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.share_outlined, size: 18),
+                label: const Text('ابعت اللوج'),
+                onPressed: _shareLog,
+              ),
+            ]),
+            const Text('اللوج بيكتب خطوات الاكتشاف والربط والأخطاء في ملف a2r-pad.log، من غير توكنات ولا أسرار — ابعته لو المشكلة فضلت.',
                 style: TextStyle(color: Colors.white54, fontSize: 12)),
             _section('الحركة (ميل وجيروسكوب)'),
             if (widget.sensorInfo.isNotEmpty)
