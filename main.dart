@@ -396,6 +396,8 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   String _deviceId = '', _deviceName = 'موبايل A2R PAD'; // هوية ثابتة للموافقة مرة واحدة
   DateTime _lastReconnect = DateTime.fromMillisecondsSinceEpoch(0);
   bool _reconnecting = false;
+  bool _autoPairing = false;
+  String _pairMsg = '';
   bool _driverOk = false;
   String _driverWhy = '';
   bool _seenPc = false; // آخر فحص حالة نجح
@@ -730,6 +732,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     _relaySync();
     _pollStatus();
     if (!_paired) {
+      _autoPair();
       WidgetsBinding.instance.addPostFrameCallback((_) => _openSetup(first: true));
     }
   }
@@ -1006,6 +1009,35 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     }
   }
 
+  // ربط تلقائي من أول فتح التطبيق: يدور ويطلب الموافقة لوحده، ويعيد
+  // المحاولة لحد ما يتربط — مش لازم يفتح الإعدادات ولا يدوس حاجة
+  Future<void> _autoPair() async {
+    if (_paired || _autoPairing) return;
+    _autoPairing = true;
+    try {
+      while (mounted && !_paired) {
+        if (mounted) setState(() => _pairMsg = 'بدوّر على الكمبيوتر…');
+        final found = await _discover();
+        if (!mounted || _paired) break;
+        if (found.isEmpty) {
+          setState(() => _pairMsg =
+              'مش لاقي الكمبيوتر — نفس الواي فاي؟ وA2R PC شغال ومحدّث؟ بدوّر تاني…');
+          await Future.delayed(const Duration(seconds: 6));
+          continue;
+        }
+        setState(() => _pairMsg =
+            'لقيت الكمبيوتر — مستني موافقتك عليه، دوس «قبول الربط»');
+        final err = await _pair(found.first.ip);
+        if (!mounted || _paired) break;
+        setState(() => _pairMsg = err ?? '');
+        await Future.delayed(const Duration(seconds: 6));
+      }
+    } finally {
+      _autoPairing = false;
+      if (mounted && _paired) setState(() => _pairMsg = '');
+    }
+  }
+
   // إعادة وصل أوتوماتيك لو عنوان الكمبيوتر اتغير (شبكة تانية أو هوت سبوت):
   // اكتشاف من جديد + طلب ربط سريع — الموافقة المحفوظة بترجع التوكن من غير
   // موافقة ولا كود، ولو مش معتمد قبل كده ما بيطلبش موافقة من ورا المستخدم
@@ -1090,22 +1122,25 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       // بث UDP اتفلتر (راوتر/أكسس بوينت): مسح TCP مباشر على /hello
       // زي A2R Link بالظبط — دفعات متوازية بمهلة قصيرة
       final ips = scanTargets(myAddrs);
-      for (var i = 0; i < ips.length && found.isEmpty; i += 64) {
-        await Future.wait(ips.skip(i).take(64).map((ip) async {
+      for (var i = 0; i < ips.length && found.isEmpty; i += 96) {
+        await Future.wait(ips.skip(i).take(96).map((ip) async {
+          HttpClient? c;
           try {
-            final c = HttpClient()
-              ..connectionTimeout = const Duration(milliseconds: 600);
+            c = HttpClient()
+              ..connectionTimeout = const Duration(milliseconds: 900);
             final req = await c
                 .getUrl(Uri.parse('http://$ip:$kHttpPort/hello'))
-                .timeout(const Duration(milliseconds: 900));
-            final res = await req.close().timeout(const Duration(milliseconds: 900));
+                .timeout(const Duration(milliseconds: 1400));
+            final res = await req.close().timeout(const Duration(milliseconds: 1400));
             final txt = await res.transform(utf8.decoder).join();
-            c.close(force: true);
             final d = jsonDecode(txt) as Map<String, dynamic>;
             if (d['a2r'] == 'pc') {
               found[ip] = PcFound(ip, (d['name'] ?? 'كمبيوتر').toString());
             }
-          } catch (_) {}
+          } catch (_) {
+          } finally {
+            c?.close(force: true);
+          }
         }));
       }
     }
@@ -1673,7 +1708,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     final text = _testMode
         ? 'وضع اختبار الأزرار (من غير إرسال)'
         : !_paired
-            ? 'مش مربوط — دوس ⚙ واربط الكمبيوتر'
+            ? (_pairMsg.isEmpty ? 'مش مربوط — بدوّر على الكمبيوتر…' : _pairMsg)
             : _padFull
                 ? 'اللاعبين اكتملوا على الكمبيوتر${_maxPlayers > 0 ? ' ($_maxPlayers)' : ''} — استنى حد يفصل'
                 : !_seenPc
