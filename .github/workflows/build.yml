@@ -51,6 +51,8 @@ jobs:
           <paths>
               <external-cache-path name="upd_ext" path="." />
               <cache-path name="upd_cache" path="." />
+              <external-files-path name="pad_files" path="." />
+              <files-path name="pad_internal" path="." />
           </paths>
           EOX
           sed -i 's|</application>|    <provider android:name=".PadFileProvider" android:authorities="${applicationId}.pad_updprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/pad_upd_paths"/></provider>\n    </application>|' "$M"
@@ -198,6 +200,27 @@ jobs:
                               "sensorsStop" -> {
                                   stopSensors()
                                   result.success(true)
+                              }
+                              "logPath" -> {
+                                  // ملف لوج ثابت في ملفات التطبيق الخارجية (يتبعت من الإعدادات)
+                                  val d = getExternalFilesDir(null) ?: filesDir
+                                  result.success(File(d, "a2r-pad.log").absolutePath)
+                              }
+                              "shareLog" -> {
+                                  val path = call.argument<String>("path") ?: ""
+                                  try {
+                                      val f = File(path)
+                                      val u = FileProvider.getUriForFile(this, packageName + ".pad_updprovider", f)
+                                      val i = Intent(Intent.ACTION_SEND)
+                                      i.type = "text/plain"
+                                      i.putExtra(Intent.EXTRA_STREAM, u)
+                                      i.putExtra(Intent.EXTRA_SUBJECT, "لوج A2R PAD")
+                                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      startActivity(Intent.createChooser(i, "ابعت لوج A2R PAD"))
+                                      result.success(true)
+                                  } catch (e: Exception) {
+                                      result.success(false)
+                                  }
                               }
                               else -> result.notImplemented()
                           }
