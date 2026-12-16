@@ -8,7 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 // A2R PAD — دراع لعب بلايستيشن على الموبايل، بيبعت حالته UDP 47820 لـ A2R PC
 // على نفس شبكة الواي فاي، والكمبيوتر بيعرّف دراع Xbox افتراضي تشوفه بيس.
-// الربط بنفس كود A2R PC (6 أرقام) والتوكن بيتحفظ على الموبايل.
+// الربط من غير كود: طلب للكمبيوتر وموافقة مرة واحدة عليه، وبعدها التوكن
+// بيتحفظ وبيتربط لوحده كل مرة.
 
 const kPadPort = 47820;
 const kDiscoverPort = 47801;
@@ -315,6 +316,7 @@ class FeatureSettings {
   bool hideOn = false; // إخفاء أزرار
   Set<int> hidden = {};
   bool mouseOn = false; // شاشة ماوس وكيبورد
+  bool relayOn = false; // وسيط للضيف على الهوت سبوت
   bool batterySaver = false;
 }
 
@@ -352,6 +354,17 @@ class PadPage extends StatefulWidget {
   State<PadPage> createState() => _PadPageState();
 }
 
+// عناوين البث لكل شبكة الموبايل عليها (واي فاي البيت أو هوت سبوت الموبايل نفسه):
+// كل عنوان محلي يطلع منه بث الشبكة الفرعية بتاعته، فالاكتشاف يشتغل لو الشبكة اتغيرت
+Set<String> broadcastTargets(List<String> addresses) {
+  final targets = <String>{'255.255.255.255'};
+  for (final a in addresses) {
+    final parts = a.split('.');
+    if (parts.length == 4) targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+  }
+  return targets;
+}
+
 class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   // حالة الدراع
   final Map<int, Set<int>> _held = {}; // bit -> pointer ids
@@ -362,6 +375,9 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
 
   // الاتصال
   String _ip = '', _token = '', _pcName = '';
+  String _deviceId = '', _deviceName = 'موبايل A2R PAD'; // هوية ثابتة للموافقة مرة واحدة
+  DateTime _lastReconnect = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _reconnecting = false;
   bool _driverOk = false;
   String _driverWhy = '';
   bool _seenPc = false; // آخر فحص حالة نجح
@@ -656,6 +672,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       _feat.hideOn = p.getBool('feat_hide') ?? false;
       _feat.hidden = decodeHidden(p.getString('hidden_btns'));
       _feat.mouseOn = p.getBool('feat_mouse') ?? false;
+      _feat.relayOn = p.getBool('feat_relay') ?? false;
       _feat.batterySaver = p.getBool('feat_battery') ?? false;
       _layout = decodeLayout(p.getString('layout_offsets'));
       final decoded = decodeProfiles(p.getString('profiles'));
@@ -680,8 +697,19 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         _syncProfile();
       }
     });
+    _deviceId = p.getString('pad_device_id') ?? '';
+    if (_deviceId.isEmpty) {
+      final r = math.Random.secure();
+      _deviceId = List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+      await p.setString('pad_device_id', _deviceId);
+    }
+    try {
+      final n = await kNative.invokeMethod<String>('deviceName');
+      if (n != null && n.trim().isNotEmpty) _deviceName = n.trim();
+    } catch (_) {}
     _sensorsSync();
     _applyBattery();
+    _relaySync();
     _pollStatus();
     if (!_paired) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openSetup(first: true));
@@ -710,6 +738,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     await p.setBool('feat_hide', _feat.hideOn);
     await p.setString('hidden_btns', encodeHidden(_feat.hidden));
     await p.setBool('feat_mouse', _feat.mouseOn);
+    await p.setBool('feat_relay', _feat.relayOn);
     await p.setBool('feat_battery', _feat.batterySaver);
     await p.setString('layout_offsets', encodeLayout(_layout));
     _syncProfile();
@@ -955,6 +984,25 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       }
     } catch (_) {
       if (mounted && _seenPc) setState(() => _seenPc = false);
+      _maybeReconnect(); // الشبكة اتغيرت؟ دوّر على الكمبيوتر من جديد
+    }
+  }
+
+  // إعادة وصل أوتوماتيك لو عنوان الكمبيوتر اتغير (شبكة تانية أو هوت سبوت):
+  // اكتشاف من جديد + طلب ربط سريع — الموافقة المحفوظة بترجع التوكن من غير
+  // موافقة ولا كود، ولو مش معتمد قبل كده ما بيطلبش موافقة من ورا المستخدم
+  Future<void> _maybeReconnect() async {
+    if (!_paired || _reconnecting) return;
+    if (DateTime.now().difference(_lastReconnect) < const Duration(seconds: 15)) return;
+    _lastReconnect = DateTime.now();
+    _reconnecting = true;
+    try {
+      for (final pc in await _discover()) {
+        if (pc.ip == _ip) continue;
+        if (await _pair(pc.ip, quick: true) == null) break;
+      }
+    } finally {
+      _reconnecting = false;
     }
   }
 
@@ -977,17 +1025,34 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           }
         } catch (_) {}
       });
-      final targets = <String>{'255.255.255.255'};
+      var targets = <String>{'255.255.255.255'};
       try {
+        final addrs = <String>[];
         for (final ni in await NetworkInterface.list(
             type: InternetAddressType.IPv4, includeLoopback: false)) {
           for (final a in ni.addresses) {
-            final parts = a.address.split('.');
-            if (parts.length == 4) {
-              targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
-            }
+            addrs.add(a.address);
           }
         }
+        targets = broadcastTargets(addrs);
+      } catch (_) {}
+      // طريق تاني: الكمبيوتر بيعلن عن نفسه كل 5 ثواني على 47811 — لو بث
+      // الموبايل اتفلتر (هوت سبوت مثلًا) إعلانه هو يوصلنا
+      RawDatagramSocket? ann;
+      try {
+        ann = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 47811);
+        ann.listen((e) {
+          if (e != RawSocketEvent.read) return;
+          final dg = ann!.receive();
+          if (dg == null) return;
+          try {
+            final d = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+            if (d['a2r'] == 'pc') {
+              found[dg.address.address] =
+                  PcFound(dg.address.address, (d['name'] ?? 'كمبيوتر').toString());
+            }
+          } catch (_) {}
+        });
       } catch (_) {}
       for (var i = 0; i < 3; i++) {
         for (final t in targets) {
@@ -998,6 +1063,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         await Future.delayed(const Duration(milliseconds: 700));
       }
       await sub.cancel();
+      ann?.close();
     } catch (_) {
     } finally {
       s?.close();
@@ -1005,35 +1071,40 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     return found.values.toList();
   }
 
-  Future<String?> _pair(String ip, String code) async {
-    try {
-      final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-      final req = await c.postUrl(Uri.parse('http://$ip:$kHttpPort/pair'));
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({'code': code.trim(), 'device': 'A2R PAD'}));
-      final res = await req.close().timeout(const Duration(seconds: 4));
-      final txt = await res.transform(utf8.decoder).join();
-      c.close(force: true);
-      final d = jsonDecode(txt) as Map<String, dynamic>;
-      if (res.statusCode == 200 && d['token'] != null) {
-        setState(() {
-          _ip = ip;
-          _token = d['token'].toString();
-          _pcName = (d['name'] ?? '').toString();
-        });
-        await _save();
-        _pollStatus();
-        return null;
+  // ربط من غير كود: طلب للكمبيوتر، موافقة مرة واحدة عليه، وبعدها تلقائي
+  Future<String?> _pair(String ip, {bool quick = false}) async {
+    final deadline = DateTime.now().add(Duration(seconds: quick ? 6 : 125));
+    while (DateTime.now().isBefore(deadline)) {
+      try {
+        final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+        final req = await c.postUrl(Uri.parse('http://$ip:$kHttpPort/pad/pair'));
+        req.headers.contentType = ContentType.json;
+        req.write(jsonEncode({'id': _deviceId, 'name': _deviceName, if (quick) 'quick': true}));
+        final res = await req.close().timeout(const Duration(seconds: 4));
+        final txt = await res.transform(utf8.decoder).join();
+        c.close(force: true);
+        final d = jsonDecode(txt) as Map<String, dynamic>;
+        if (d['state'] == 'approved' && d['token'] != null) {
+          setState(() {
+            _ip = ip;
+            _token = d['token'].toString();
+            _pcName = (d['name'] ?? '').toString();
+          });
+          await _save();
+          _relaySync();
+          _pollStatus();
+          return null;
+        }
+        if (quick && d['state'] == 'asking') return 'asking';
+        if (d['state'] == 'rejected') {
+          return 'الكمبيوتر رفض الربط — دوس اربط تاني ووافق على الكمبيوتر';
+        }
+      } catch (_) {
+        return 'مش عارف أوصل للكمبيوتر — اتأكد إن الموبايل والكمبيوتر على نفس الواي فاي وإن A2R PC شغال ومحدّث';
       }
-      final err = (d['error'] ?? '').toString();
-      if (err == 'pair_closed') {
-        return 'الربط مقفول على الكمبيوتر — افتح A2R PC ودوس «اربط موبايل جديد» وبعدين اكتب الكود';
-      }
-      if (err.startsWith('locked')) return 'اتقفل مؤقتًا من كتر المحاولات — استنى دقيقة';
-      return 'الكود غلط — اتأكد من الكود اللي ظاهر في A2R PC';
-    } catch (_) {
-      return 'مش عارف أوصل للكمبيوتر — اتأكد إن الموبايل والكمبيوتر على نفس الواي فاي وإن A2R PC شغال';
+      await Future.delayed(const Duration(seconds: 2));
     }
+    return 'مفيش موافقة من الكمبيوتر — افتح A2R PC ووافق على طلب الربط';
   }
 
   void _press(int bit, int pointer, bool down) {
@@ -1793,6 +1864,113 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     );
   }
 
+
+  // ---------------------------------------------------------- وسيط للضيف
+  // موبايل أحمد على واي فاي البيت وفاتح هوت سبوت: الضيف يوصل بالهوت سبوت بس،
+  // وموبايل أحمد يستقبل دراعه ويوصّله للكمبيوتر. الضيف بيشوف الوسيط كأنه
+  // الكمبيوتر (اكتشاف + طلب ربط بيعدي للكمبيوتر الحقيقي للموافقة مرة واحدة)،
+  // وحزم الدراع بتعدي زي ما هي بتوكن الضيف، فالكمبيوتر يديله خانة لاعب لوحده.
+  RawDatagramSocket? _relayDisc, _relayPad;
+  HttpServer? _relayHttp;
+  final Map<String, RawDatagramSocket> _relayOut = {}; // توكن الضيف -> سوكيت للكمبيوتر
+  final Map<String, InternetAddress> _relayGuestAddr = {};
+  final Map<String, int> _relayGuestPort = {};
+
+  Future<void> _relaySync() async {
+    final want = _feat.relayOn && _paired;
+    if (!want) {
+      _relayDisc?.close(); _relayDisc = null;
+      _relayPad?.close(); _relayPad = null;
+      await _relayHttp?.close(force: true); _relayHttp = null;
+      for (final o in _relayOut.values) { o.close(); }
+      _relayOut.clear();
+      return;
+    }
+    if (_relayDisc != null) return; // شغال أصلًا
+    try {
+      _relayDisc = await RawDatagramSocket.bind(InternetAddress.anyIPv4, kDiscoverPort);
+      _relayDisc!.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final dg = _relayDisc?.receive();
+        if (dg == null) return;
+        if (utf8.decode(dg.data, allowMalformed: true).trim() != 'A2R-PC?') return;
+        final reply = jsonEncode({'a2r': 'pc', 'name': 'وسيط A2R PAD', 'port': kHttpPort,
+            'caps': 'pad,relay', 'pad_port': kPadPort, 'pad_max': 4, 'pad_input': true});
+        _relayDisc?.send(utf8.encode(reply), dg.address, dg.port);
+      });
+    } catch (_) { _relayDisc = null; }
+    try {
+      _relayPad = await RawDatagramSocket.bind(InternetAddress.anyIPv4, kPadPort);
+      _relayPad!.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final dg = _relayPad?.receive();
+        if (dg != null) _relayForward(dg);
+      });
+    } catch (_) { _relayPad = null; }
+    try {
+      _relayHttp = await HttpServer.bind(InternetAddress.anyIPv4, kHttpPort);
+      _relayHttp!.listen(_relayHttpReq);
+    } catch (_) { _relayHttp = null; }
+  }
+
+  Future<void> _relayForward(Datagram dg) async {
+    if (!_paired) return;
+    String tok;
+    try {
+      final d = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+      tok = (d['tok'] ?? '').toString();
+    } catch (_) { return; }
+    if (tok.isEmpty || tok == _token) return; // حزم الضيف بس، مش حزمي أنا
+    _relayGuestAddr[tok] = dg.address;
+    _relayGuestPort[tok] = dg.port;
+    var out = _relayOut[tok];
+    if (out == null) {
+      if (_relayOut.length >= 4) return;
+      try {
+        out = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      } catch (_) { return; }
+      _relayOut[tok] = out;
+      out.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final back = out!.receive();
+        final ga = _relayGuestAddr[tok];
+        final gp = _relayGuestPort[tok];
+        if (back != null && ga != null && gp != null) {
+          _relayPad?.send(back.data, ga, gp); // اهتزاز/pong راجع للضيف
+        }
+      });
+    }
+    try {
+      out.send(dg.data, InternetAddress(_ip), kPadPort);
+    } catch (_) {}
+  }
+
+  // طلبات الضيف HTTP (ربط/حالة) بتعدي للكمبيوتر الحقيقي زي ما هي
+  Future<void> _relayHttpReq(HttpRequest req) async {
+    try {
+      final body = await req.fold<List<int>>([], (a, b) => a..addAll(b));
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      final out = await c.openUrl(req.method,
+          Uri.parse('http://$_ip:$kHttpPort${req.uri.path}'));
+      final tok = req.headers.value('x-a2r-token');
+      if (tok != null) out.headers.set('X-A2R-Token', tok);
+      if (body.isNotEmpty) {
+        out.headers.contentType = ContentType.json;
+        out.add(body);
+      }
+      final res = await out.close().timeout(const Duration(seconds: 5));
+      final txt = await res.transform(utf8.decoder).join();
+      c.close(force: true);
+      req.response.statusCode = res.statusCode;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(txt);
+    } catch (_) {
+      req.response.statusCode = 502;
+      req.response.write(jsonEncode({'state': 'asking'}));
+    }
+    await req.response.close();
+  }
+
   // ---------------------------------------------------------- الإعدادات/الربط
   Future<void> _openSetup({bool first = false}) async {
     _sendBye();
@@ -1836,6 +2014,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             setState(() {});
             _sensorsSync();
             _applyBattery();
+            _relaySync();
             _save();
           },
           onEditLayout: _enterEditLayout,
@@ -1850,6 +2029,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           onForget: () async {
             _sendBye();
             setState(() { _ip = ''; _token = ''; _pcName = ''; _seenPc = false; });
+            _relaySync();
             await _save();
           },
         ),
@@ -2069,7 +2249,7 @@ class _SetupDialog extends StatefulWidget {
   final String pcName, ip, driverWhy;
   final double scale, opacity;
   final Future<List<PcFound>> Function() discover;
-  final Future<String?> Function(String, String) pair;
+  final Future<String?> Function(String) pair;
   final void Function(double, double, bool) onSettings;
   final Future<void> Function() onForget;
   final int shape;
@@ -2112,7 +2292,6 @@ class _SetupDialogState extends State<_SetupDialog> {
   bool _searching = false, _pairing = false;
   String _msg = '';
   PcFound? _sel;
-  final _code = TextEditingController();
   late double _scale = widget.scale, _opacity = widget.opacity;
   late bool _vibrate = widget.vibrate;
   late int _shape = widget.shape;
@@ -2194,7 +2373,6 @@ class _SetupDialogState extends State<_SetupDialog> {
 
   @override
   void dispose() {
-    _code.dispose();
     _profileName.dispose();
     super.dispose();
   }
@@ -2211,12 +2389,13 @@ class _SetupDialogState extends State<_SetupDialog> {
         _msg = 'مش لاقي كمبيوتر على الشبكة — اتأكد إن A2R PC شغال وإنكم على نفس الواي فاي';
       }
     });
+    if (r.isNotEmpty && !_pairing) _doPair(); // لقى الكمبيوتر: يطلب الربط لوحده
   }
 
   Future<void> _doPair() async {
     if (_sel == null) return;
     setState(() { _pairing = true; _msg = ''; });
-    final err = await widget.pair(_sel!.ip, _code.text);
+    final err = await widget.pair(_sel!.ip);
     if (!mounted) return;
     setState(() { _pairing = false; _msg = err ?? 'اتربط ✓'; });
     if (err == null) Navigator.of(context).pop();
@@ -2260,9 +2439,7 @@ class _SetupDialogState extends State<_SetupDialog> {
                 child: const Text('فك الربط واربط كمبيوتر تاني'),
               ),
             ] else ...[
-              const Text('١) افتح A2R PC على الكمبيوتر (نفس الواي فاي)\n'
-                  '٢) لو الكود مش ظاهر دوس «اربط موبايل جديد»\n'
-                  '٣) اختار الكمبيوتر واكتب الكود اللي ظاهر عنده'),
+              const Text('من غير كود: أول ما يلاقي الكمبيوتر هيطلب الربط، وافق مرة واحدة على الكمبيوتر وبعدها هيتربط لوحده كل مرة.'),
               const SizedBox(height: 10),
               if (_searching)
                 const Row(children: [
@@ -2279,13 +2456,9 @@ class _SetupDialogState extends State<_SetupDialog> {
                   ),
               Row(children: [
                 Expanded(
-                  child: TextField(
-                    controller: _code,
-                    keyboardType: TextInputType.number,
-                    maxLength: 6,
-                    decoration: const InputDecoration(
-                        labelText: 'كود الربط (6 أرقام)', counterText: ''),
-                  ),
+                  child: Text(_pairing
+                      ? 'مستني موافقة الكمبيوتر… دوس «قبول» في الرسالة اللي ظهرت عنده'
+                      : 'اختار الكمبيوتر ودوس اربط'),
                 ),
                 const SizedBox(width: 10),
                 FilledButton(
@@ -2493,6 +2666,10 @@ class _SetupDialogState extends State<_SetupDialog> {
             _featSwitch('شاشة ماوس وكيبورد',
                 'زرار في شاشة الدراع يفتح لوحة لمس وكتابة للكمبيوتر',
                 _f.mouseOn, (v) => _f.mouseOn = v),
+            _section('وسيط للضيف (هوت سبوت)'),
+            _featSwitch('وضع الوسيط',
+                'اللي هيلعب معاك يوصل بهوت سبوت موبايلك بس، وموبايلك يوصّل دراعه للكمبيوتر على الواي فاي. الموافقة على الكمبيوتر مرة واحدة للضيف، وبعدها بيتربط لوحده.',
+                _f.relayOn, (v) => _f.relayOn = v),
             const Divider(height: 28),
             const Text('بروفايل اللعبة',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
