@@ -365,6 +365,24 @@ Set<String> broadcastTargets(List<String> addresses) {
   return targets;
 }
 
+// عناوين مسح TCP الاحتياطي: كل شبكة فرعية للموبايل /24 — الراوتر/الأكسس
+// بوينت عند أحمد بيفلتر بث UDP، فالمسح المباشر هو اللي بيلاقي الكمبيوتر
+// (نفس حل A2R Link). من غير عنوان الموبايل نفسه.
+List<String> scanTargets(List<String> addresses) {
+  final out = <String>{};
+  for (final a in addresses) {
+    final parts = a.split('.');
+    if (parts.length != 4) continue;
+    final nums = parts.map(int.tryParse).toList();
+    if (nums.any((n) => n == null || n < 0 || n > 255)) continue;
+    for (var i = 1; i < 255; i++) {
+      final ip = '${parts[0]}.${parts[1]}.${parts[2]}.$i';
+      if (ip != a) out.add(ip);
+    }
+  }
+  return out.toList();
+}
+
 class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   // حالة الدراع
   final Map<int, Set<int>> _held = {}; // bit -> pointer ids
@@ -1009,6 +1027,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   // ---------------------------------------------------------- اكتشاف + ربط
   Future<List<PcFound>> _discover() async {
     final found = <String, PcFound>{};
+    final myAddrs = <String>[];
     RawDatagramSocket? s;
     try {
       s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -1027,14 +1046,13 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       });
       var targets = <String>{'255.255.255.255'};
       try {
-        final addrs = <String>[];
         for (final ni in await NetworkInterface.list(
             type: InternetAddressType.IPv4, includeLoopback: false)) {
           for (final a in ni.addresses) {
-            addrs.add(a.address);
+            myAddrs.add(a.address);
           }
         }
-        targets = broadcastTargets(addrs);
+        targets = broadcastTargets(myAddrs);
       } catch (_) {}
       // طريق تاني: الكمبيوتر بيعلن عن نفسه كل 5 ثواني على 47811 — لو بث
       // الموبايل اتفلتر (هوت سبوت مثلًا) إعلانه هو يوصلنا
@@ -1067,6 +1085,29 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     } catch (_) {
     } finally {
       s?.close();
+    }
+    if (found.isEmpty) {
+      // بث UDP اتفلتر (راوتر/أكسس بوينت): مسح TCP مباشر على /hello
+      // زي A2R Link بالظبط — دفعات متوازية بمهلة قصيرة
+      final ips = scanTargets(myAddrs);
+      for (var i = 0; i < ips.length && found.isEmpty; i += 64) {
+        await Future.wait(ips.skip(i).take(64).map((ip) async {
+          try {
+            final c = HttpClient()
+              ..connectionTimeout = const Duration(milliseconds: 600);
+            final req = await c
+                .getUrl(Uri.parse('http://$ip:$kHttpPort/hello'))
+                .timeout(const Duration(milliseconds: 900));
+            final res = await req.close().timeout(const Duration(milliseconds: 900));
+            final txt = await res.transform(utf8.decoder).join();
+            c.close(force: true);
+            final d = jsonDecode(txt) as Map<String, dynamic>;
+            if (d['a2r'] == 'pc') {
+              found[ip] = PcFound(ip, (d['name'] ?? 'كمبيوتر').toString());
+            }
+          } catch (_) {}
+        }));
+      }
     }
     return found.values.toList();
   }
@@ -2386,10 +2427,16 @@ class _SetupDialogState extends State<_SetupDialog> {
       _found = r;
       _sel = r.isNotEmpty ? r.first : null;
       if (r.isEmpty) {
-        _msg = 'مش لاقي كمبيوتر على الشبكة — اتأكد إن A2R PC شغال وإنكم على نفس الواي فاي';
+        _msg = 'لسه مش لاقي الكمبيوتر، وبدوّر تاني لوحده… اتأكد إن A2R PC شغال على الكمبيوتر وإن الموبايل والكمبيوتر على نفس الواي فاي، ولو ويندوز طلب سماح الجدار الناري وافق';
       }
     });
     if (r.isNotEmpty && !_pairing) _doPair(); // لقى الكمبيوتر: يطلب الربط لوحده
+    if (r.isEmpty && mounted && !widget.paired) {
+      // إعادة بحث لوحدها: لو فتح التطبيق قبل الكمبيوتر ما يشتغل
+      Future.delayed(const Duration(seconds: 6), () {
+        if (mounted && !_searching && !_pairing && _found.isEmpty) _search();
+      });
+    }
   }
 
   Future<void> _doPair() async {
