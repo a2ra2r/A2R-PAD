@@ -267,6 +267,45 @@ int comboBitAt(List<ComboStep> steps, int elapsedMs) {
   return -1;
 }
 
+// ---- اختصارات PES: زرار واحد يعمل حركة جاهزة (تحكم قياسي بلايستيشن) ----
+// ضغط = إكس + مربع طول ما صباعك دايس (ضغط + ضغط زميل)، تتبع = R2 احتواء
+// وانت بتحرك العصاية الشمال، بينية = مثلث طول ما صباعك دايس (قوتها بمدة
+// الدوسة)، تسديدة قوية = مربع 450ms ويتفك لوحده. الأزرار فيزيائية فبتعدي
+// على تخصيص الأزرار (remap) زي أي ضغطة عادية.
+class PesShortcut {
+  final String id, label, hint;
+  final Set<int> bits;
+  final int autoReleaseMs; // 0 = يفضل شغال طول ما صباعك دايس
+  const PesShortcut(this.id, this.label, this.hint, this.bits,
+      {this.autoReleaseMs = 0});
+}
+
+const kPesShortcuts = <PesShortcut>[
+  PesShortcut('press', 'ضغط', 'إكس + مربع: ضغط وضغط زميل مع بعض',
+      {bCross, bSquare}),
+  PesShortcut('track', 'تتبع', 'R2 احتواء: امسكه وحرّك العصاية الشمال ورا اللاعب',
+      {bR2}),
+  PesShortcut('through', 'بينية', 'مثلث: تمريرة بينية، قوتها بمدة دوسك',
+      {bTriangle}),
+  PesShortcut('power', 'تسديدة قوية', 'مربع 450ms ويتفك لوحده: تسديدة بقوة ثابتة',
+      {bSquare}, autoReleaseMs: 450),
+];
+
+PesShortcut? pesShortcutById(String id) {
+  for (final sc in kPesShortcuts) {
+    if (sc.id == id) return sc;
+  }
+  return null;
+}
+
+/// الأزرار الفيزيائية اللي الاختصارات الشغالة دلوقتي دايساها
+Set<int> pesShortcutBits(Iterable<String> activeIds) => {
+      for (final id in activeIds) ...?pesShortcutById(id)?.bits,
+    };
+
+// تكبير بصري للزرار المضغوط (الشكل بس، منطقة اللمس زي ما هي)
+double pressScale(bool enabled, bool down) => enabled && down ? 1.14 : 1.0;
+
 // ---- ترتيب الأزرار بالسحب: إزاحات (نسبة من الشاشة) لكل شكل لوحده ----
 // الشكل: {"0": {"dpad": [dx, dy], ...}, "1": {...}}
 const kLayoutIds = ['dpad', 'face', 'lstick', 'rstick', 'center', 'l3', 'r3'];
@@ -368,6 +407,9 @@ class FeatureSettings {
   bool gyroInvert = false;
   bool comboOn = false;
   List<ComboStep> combo = [];
+  bool pesOn = false; // اختصارات PES في شاشة الدراع
+  bool pesVibrate = true; // اهتزاز خفيف عند دوسة الاختصار
+  bool pressScaleOn = false; // تكبير الزر المضغوط لحظة دوسه
   bool hideOn = false; // إخفاء أزرار
   Set<int> hidden = {};
   bool mouseOn = false; // شاشة ماوس وكيبورد
@@ -489,6 +531,8 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   int _comboBit = -1; // زرار الكومبو المضغوط دلوقتي (-1 = مش شغال)
   Timer? _comboTimer;
   DateTime? _comboStartedAt;
+  final Map<String, Set<int>> _pesHeld = {}; // اختصار PES -> صوابع دايساه
+  Timer? _pesPowerTimer; // فك التسديدة القوية لوحدها بعد 450ms
   Map<int, Map<String, List<double>>> _layout = {0: {}, 1: {}};
   bool _editLayout = false; // وضع ترتيب الأزرار بالسحب
   double _lastW = 1, _lastH = 1;
@@ -542,11 +586,28 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     pr.deadzone = _deadzone;
   }
 
+  Set<int> get _pesBits => _feat.pesOn
+      ? pesShortcutBits(
+          [for (final e in _pesHeld.entries) if (e.value.isNotEmpty) e.key])
+      : const {};
+
+  bool _bitDown(int bit) =>
+      ((_held[bit]?.isNotEmpty) ?? false) ||
+      (_feat.comboOn && _comboBit == bit) ||
+      _pesBits.contains(bit);
+
+  Widget _pressScaled(bool down, Widget child) => AnimatedScale(
+        scale: pressScale(_feat.pressScaleOn, down),
+        duration: const Duration(milliseconds: 70),
+        child: child,
+      );
+
   int get _mask => maskFrom(
         {
           for (final e in _held.entries)
             if (e.value.isNotEmpty) e.key,
           if (_feat.comboOn && _comboBit >= 0) _comboBit,
+          ..._pesBits,
         },
         _remap,
         {if (_lockR1) bR1, if (_lockR2) bR2},
@@ -587,6 +648,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     _statusTimer?.cancel();
     _pingTimer?.cancel();
     _comboTimer?.cancel();
+    _pesPowerTimer?.cancel();
     _mouseText.dispose();
     _sensorsStop();
     _setBrightness(-1);
@@ -606,6 +668,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       _sensorsStop();
       _setBrightness(-1);
       _stopCombo();
+      _stopPesShortcuts();
       // التطبيق اتقفل/اتصغّر: صفّر وبلّغ الكمبيوتر علشان مفيش زرار يعلّق
       _held.clear();
       _lx = _ly = _rx = _ry = 0;
@@ -724,6 +787,40 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     }
   }
 
+  // ---------------------------------------------------------- اختصارات PES
+  void _pesPress(PesShortcut sc, int pointer, bool down) {
+    if (!_feat.pesOn) return;
+    final set = _pesHeld.putIfAbsent(sc.id, () => <int>{});
+    final was = set.isNotEmpty;
+    if (down) {
+      set.add(pointer);
+      if (!was && _vibrate && _feat.pesVibrate) {
+        HapticFeedback.lightImpact();
+      }
+      if (sc.autoReleaseMs > 0) {
+        // تسديدة قوية: مربع بيتفك لوحده بعد مدة ثابتة حتى لو صباعك لسه دايس
+        _pesPowerTimer?.cancel();
+        _pesPowerTimer = Timer(Duration(milliseconds: sc.autoReleaseMs), () {
+          _pesHeld[sc.id]?.remove(pointer);
+          if (mounted) setState(() {});
+        });
+      }
+    } else {
+      set.remove(pointer);
+      if (sc.autoReleaseMs > 0 && set.isEmpty) _pesPowerTimer?.cancel();
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _stopPesShortcuts() {
+    _pesPowerTimer?.cancel();
+    _pesPowerTimer = null;
+    if (_pesHeld.isNotEmpty) {
+      _pesHeld.clear();
+      if (mounted) setState(() {});
+    }
+  }
+
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
     if (!mounted) return;
@@ -746,6 +843,9 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
       _feat.gyroInvert = p.getBool('gyro_invert') ?? false;
       _feat.comboOn = p.getBool('feat_combo') ?? false;
       _feat.combo = decodeCombo(p.getString('combo_steps'));
+      _feat.pesOn = p.getBool('feat_pes') ?? false;
+      _feat.pesVibrate = p.getBool('feat_pes_vibrate') ?? true;
+      _feat.pressScaleOn = p.getBool('feat_press_scale') ?? false;
       _feat.hideOn = p.getBool('feat_hide') ?? false;
       _feat.hidden = decodeHidden(p.getString('hidden_btns'));
       _feat.mouseOn = p.getBool('feat_mouse') ?? false;
@@ -813,6 +913,9 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
     await p.setBool('gyro_invert', _feat.gyroInvert);
     await p.setBool('feat_combo', _feat.comboOn);
     await p.setString('combo_steps', encodeCombo(_feat.combo));
+    await p.setBool('feat_pes', _feat.pesOn);
+    await p.setBool('feat_pes_vibrate', _feat.pesVibrate);
+    await p.setBool('feat_press_scale', _feat.pressScaleOn);
     await p.setBool('feat_hide', _feat.hideOn);
     await p.setString('hidden_btns', encodeHidden(_feat.hidden));
     await p.setBool('feat_mouse', _feat.mouseOn);
@@ -1004,6 +1107,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   void _enterMouseMode() {
     _sendBye(); // الدراع يتصفّر على الكمبيوتر طول ما إحنا في شاشة الماوس
     _stopCombo();
+    _stopPesShortcuts();
     _held.clear();
     setState(() => _mouseMode = true);
     _sensorsSync();
@@ -1019,6 +1123,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   void _enterEditLayout() {
     _sendBye();
     _stopCombo();
+    _stopPesShortcuts();
     _held.clear();
     setState(() => _editLayout = true);
   }
@@ -1421,10 +1526,19 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             child: const Directionality(
                 textDirection: TextDirection.rtl, child: UpdBannerBar()),
           ),
-          // زرار الكومبو — بيظهر بس لو الميزة شغالة
+          // اختصارات PES — أربعة أزرار في النص بين العصايتين
+          if (_feat.pesOn && !_editLayout)
+            Positioned(
+              bottom: h * 0.16,
+              left: w * (real ? 0.405 : 0.385),
+              right: w * (real ? 0.405 : 0.385),
+              child: _pesShortcuts(u),
+            ),
+          // زرار الكومبو — بيظهر بس لو الميزة شغالة (بيطلع فوق لو PES شغالة)
           if (_feat.comboOn && !_editLayout)
             Positioned(
-              bottom: h * 0.17, left: w * 0.42, right: w * 0.42,
+              bottom: h * (_feat.pesOn ? 0.36 : 0.17),
+              left: w * 0.42, right: w * 0.42,
               child: Center(child: _comboBtn(u)),
             ),
           if (_editLayout) _editBanner(w, h),
@@ -1543,6 +1657,53 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
               color: running ? Colors.black87 : Colors.white,
               fontWeight: FontWeight.bold,
               fontSize: u * 0.034),
+        ),
+      ),
+    );
+  }
+
+  Widget _pesShortcuts(double u) {
+    Widget row(PesShortcut a, PesShortcut b) => Row(children: [
+          Expanded(child: _pesBtn(a, u)),
+          const SizedBox(width: 6),
+          Expanded(child: _pesBtn(b, u)),
+        ]);
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        row(kPesShortcuts[0], kPesShortcuts[1]),
+        const SizedBox(height: 6),
+        row(kPesShortcuts[2], kPesShortcuts[3]),
+      ]),
+    );
+  }
+
+  Widget _pesBtn(PesShortcut sc, double u) {
+    final down = _pesHeld[sc.id]?.isNotEmpty ?? false;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (e) => _pesPress(sc, e.pointer, true),
+      onPointerUp: (e) => _pesPress(sc, e.pointer, false),
+      onPointerCancel: (e) => _pesPress(sc, e.pointer, false),
+      child: _pressScaled(
+        down,
+        Container(
+          height: u * 0.078,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: down
+                ? const Color(0xFFA0FF3C).withValues(alpha: 0.92)
+                : Colors.white24.withValues(alpha: _opacity * 0.4),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+                color: down ? const Color(0xFFA0FF3C) : Colors.white54,
+                width: down ? 2.4 : 1.4),
+          ),
+          child: Text(sc.label,
+              style: TextStyle(
+                  color: down ? Colors.black87 : Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: u * 0.03)),
         ),
       ),
     );
@@ -1825,13 +1986,13 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
 
   Widget _btn(int bit, double size, Widget child,
       {Color? ring, bool round = true, double? width}) {
-    final down = (_held[bit]?.isNotEmpty) ?? false;
+    final down = _bitDown(bit);
     final real = _shape == 1;
     return Listener(
       onPointerDown: (e) => _press(bit, e.pointer, true),
       onPointerUp: (e) => _press(bit, e.pointer, false),
       onPointerCancel: (e) => _press(bit, e.pointer, false),
-      child: Container(
+      child: _pressScaled(down, Container(
         width: width ?? size,
         height: size,
         decoration: BoxDecoration(
@@ -1859,7 +2020,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         ),
         alignment: Alignment.center,
         child: child,
-      ),
+      )),
     );
   }
 
@@ -1895,7 +2056,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
   // منطقة لمس كتف كبيرة ممتدة على الحافة، والزرار المرسوم أصغر منها ومحاذي للركن
   Widget _shoulderZone(String label, int bit, double u, bool rightSide) {
     final locked = (bit == bR1 && _lockR1) || (bit == bR2 && _lockR2);
-    final down = ((_held[bit]?.isNotEmpty) ?? false) || locked;
+    final down = _bitDown(bit) || locked;
     final real = _shape == 1;
     final pillH = u * 0.095;
     return Listener(
@@ -1908,7 +2069,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
         alignment: rightSide ? Alignment.topRight : Alignment.topLeft,
         padding: EdgeInsets.only(
             top: 6, left: rightSide ? 0 : 8, right: rightSide ? 8 : 0),
-        child: Container(
+        child: _pressScaled(down, Container(
           width: u * 0.30,
           height: pillH,
           decoration: BoxDecoration(
@@ -1940,19 +2101,19 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
                       : (real ? const Color(0xFFC6FF7A) : Colors.white),
                   fontWeight: FontWeight.bold,
                   fontSize: pillH * 0.42)),
-        ),
+        )),
       ),
     );
   }
 
   Widget _smallBtn(String label, int bit, double u) {
     if (_isHidden(bit)) return SizedBox(width: u * 0.09, height: u * 0.05);
-    final down = (_held[bit]?.isNotEmpty) ?? false;
+    final down = _bitDown(bit);
     return Listener(
       onPointerDown: (e) => _press(bit, e.pointer, true),
       onPointerUp: (e) => _press(bit, e.pointer, false),
       onPointerCancel: (e) => _press(bit, e.pointer, false),
-      child: Container(
+      child: _pressScaled(down, Container(
         padding: EdgeInsets.symmetric(horizontal: u * 0.028, vertical: u * 0.016),
         decoration: BoxDecoration(
           color: (down ? Colors.white : Colors.white24)
@@ -1964,7 +2125,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
             style: TextStyle(
                 color: down ? Colors.black87 : Colors.white70,
                 fontSize: u * 0.03, fontWeight: FontWeight.bold)),
-      ),
+      )),
     );
   }
 
@@ -2176,6 +2337,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           onFeat: () {
             // أي مفتاح اتغيّر: طبّق فورًا واحفظ
             if (!_feat.comboOn) _stopCombo();
+            if (!_feat.pesOn) _stopPesShortcuts();
             if (!_feat.mouseOn && _mouseMode) _mouseMode = false;
             setState(() {});
             _sensorsSync();
@@ -2190,6 +2352,7 @@ class _PadPageState extends State<PadPage> with WidgetsBindingObserver {
           },
           onTest: () {
             _sendBye();
+            _stopPesShortcuts();
             setState(() { _testMode = true; _lastTestBit = -1; });
           },
           onForget: () async {
@@ -2800,6 +2963,21 @@ class _SetupDialogState extends State<_SetupDialog> {
               _featSwitch('عكس اتجاه التصويب', 'لو التصويب بيروح العكس شغّل دي',
                   _f.gyroInvert, (v) => _f.gyroInvert = v),
             ],
+            _section('اختصارات PES'),
+            _featSwitch('اختصارات PES في شاشة الدراع',
+                'ضغط (إكس+مربع) وتتبع (R2 احتواء) وبينية (مثلث) وتسديدة قوية (مربع بتوقيت ثابت) — كل واحدة بزر واحد في النص بين العصايتين',
+                _f.pesOn, (v) => _f.pesOn = v),
+            if (_f.pesOn) ...[
+              _featSwitch('اهتزاز خفيف عند دوسة الاختصار',
+                  'نبضة صغيرة تأكد إن الدوسة وصلت',
+                  _f.pesVibrate, (v) => _f.pesVibrate = v),
+              const Text(
+                  'ضغط وتتبع وبينية شغالين طول ما صباعك دايس (التتبع: حرّك العصاية الشمال وانت دايسه)، والتسديدة القوية دوسة واحدة وبتتفك لوحدها. الاختصارات بتعدي على تخصيص الأزرار زي الضغط العادي.',
+                  style: TextStyle(color: Colors.white54, fontSize: 12)),
+            ],
+            _featSwitch('تكبير الزر المضغوط',
+                'الزر يكبر لحظة دوسه (الشكل بس، منطقة اللمس زي ما هي)',
+                _f.pressScaleOn, (v) => _f.pressScaleOn = v),
             _section('الكومبو'),
             _featSwitch('زرار كومبو في شاشة الدراع',
                 'دوسة واحدة تنفذ سلسلة أزرار بتوقيتاتها',
